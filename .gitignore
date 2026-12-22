@@ -1,0 +1,14 @@
+# Binaries & build outputs
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+goscope
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

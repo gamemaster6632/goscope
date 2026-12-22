@@ -1,0 +1,27 @@
+{
+  "disable": [],
+  "layers": {
+    "internal/budget": [],
+    "internal/config": [],
+    "internal/loader": ["internal/budget"],
+    "internal/outline": ["internal/budget", "internal/loader"],
+    "internal/impact": ["internal/budget", "internal/loader"],
+    "internal/slice": ["internal/budget", "internal/impact", "internal/loader"],
+    "internal/guard": ["internal/budget", "internal/config", "internal/loader"],
+    "internal/refactor": ["internal/budget", "internal/impact", "internal/loader"],
+    "internal/toolexec": ["internal/guard", "internal/loader"],
+    "internal/mcp": [
+      "internal/budget",
+      "internal/guard",
+      "internal/impact",
+      "internal/loader",
+      "internal/outline",
+      "internal/refactor",
+      "internal/slice"
+    ]
+  },
+  "forbid_imports": {
+    "internal/budget": ["os/exec", "net/http"],
+    "internal/config": ["os/exec", "net/http"]
+  }
+}
