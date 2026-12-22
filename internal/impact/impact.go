@@ -95,12 +95,13 @@ func AnalyzeObject(ws *loader.Workspace, obj types.Object, opts Options) *Report
 	return analyzeObjectWithIndex(ws, obj, opts, nil)
 }
 
-// workspaceIndex caches reference and reverse-call maps once so multi-symbol analyses
-// like DiffImpact run in O(1) scans instead of O(symbols * AST).
+// workspaceIndex caches reference and reverse-call maps keyed by canonical symbol ID
+// so cross-package callers still match when the target package has white-box `_test.go` files
+// (where go/packages constructs distinct types.Object pointers for base vs `[pkg.test]` variants).
 type workspaceIndex struct {
 	pkgs     []*packages.Package
-	usesByOp map[types.Object][]refHit
-	revCalls map[types.Object][]callerEdge
+	usesByOp map[string][]refHit
+	revCalls map[string][]callerEdge
 }
 
 type refHit struct {
@@ -108,10 +109,72 @@ type refHit struct {
 	ident *ast.Ident
 }
 
+func canonicalObjKey(ws *loader.Workspace, obj types.Object) string {
+	if obj == nil {
+		return ""
+	}
+	if obj.Pkg() != nil {
+		normPkg := normalizeTestPkg(obj.Pkg().Path())
+		switch o := obj.(type) {
+		case *types.Func:
+			if sig, ok := o.Type().(*types.Signature); ok && sig.Recv() != nil {
+				return fmt.Sprintf("%s.(%s).%s", normPkg, recvTypeName(sig.Recv().Type()), o.Name())
+			}
+			if o.Parent() == o.Pkg().Scope() {
+				return fmt.Sprintf("%s.func:%s", normPkg, o.Name())
+			}
+		case *types.TypeName:
+			if o.Parent() == o.Pkg().Scope() {
+				return fmt.Sprintf("%s.type:%s", normPkg, o.Name())
+			}
+		case *types.Const:
+			if o.Parent() == o.Pkg().Scope() {
+				return fmt.Sprintf("%s.const:%s", normPkg, o.Name())
+			}
+		case *types.Var:
+			if o.IsField() {
+				if owner := findFieldOwnerInPkg(o.Pkg(), o); owner != "" {
+					return fmt.Sprintf("%s.field:%s.%s", normPkg, owner, o.Name())
+				}
+			} else if o.Parent() == o.Pkg().Scope() {
+				return fmt.Sprintf("%s.var:%s", normPkg, o.Name())
+			}
+		}
+	}
+	p := ws.Fset.Position(obj.Pos())
+	if p.IsValid() {
+		return fmt.Sprintf("pos:%s:%d:%d:%s", filepath.ToSlash(filepath.Clean(p.Filename)), p.Line, p.Column, obj.Name())
+	}
+	return fmt.Sprintf("ptr:%p", obj)
+}
+
+func findFieldOwnerInPkg(pkg *types.Package, field *types.Var) string {
+	if pkg == nil {
+		return ""
+	}
+	scope := pkg.Scope()
+	for _, name := range scope.Names() {
+		tn, ok := scope.Lookup(name).(*types.TypeName)
+		if !ok {
+			continue
+		}
+		st, ok := tn.Type().Underlying().(*types.Struct)
+		if !ok {
+			continue
+		}
+		for i := range st.NumFields() {
+			if st.Field(i) == field {
+				return tn.Name()
+			}
+		}
+	}
+	return ""
+}
+
 func buildWorkspaceIndex(ws *loader.Workspace) *workspaceIndex {
 	pkgs := ws.EffectivePackages()
-	uses := make(map[types.Object][]refHit)
-	rev := make(map[types.Object][]callerEdge)
+	uses := make(map[string][]refHit)
+	rev := make(map[string][]callerEdge)
 	seenEdge := make(map[string]bool)
 
 	for _, pkg := range pkgs {
@@ -122,7 +185,8 @@ func buildWorkspaceIndex(ws *loader.Workspace) *workspaceIndex {
 			if used == nil {
 				continue
 			}
-			uses[used] = append(uses[used], refHit{pkg: pkg, ident: ident})
+			usedKey := canonicalObjKey(ws, used)
+			uses[usedKey] = append(uses[usedKey], refHit{pkg: pkg, ident: ident})
 
 			if _, isFunc := used.(*types.Func); !isFunc {
 				continue
@@ -133,16 +197,21 @@ func buildWorkspaceIndex(ws *loader.Workspace) *workspaceIndex {
 			}
 			file := findASTFile(ws, pkg, pos.Filename)
 			_, callerName, callerObj := classifyReference(pkg, file, ident)
-			if callerObj == nil || callerObj == used || callerName == "" {
+			if callerObj == nil || callerName == "" {
+				continue
+			}
+			callerKey := canonicalObjKey(ws, callerObj)
+			if callerKey == usedKey {
 				continue
 			}
 			rel := ws.RelPath(pos.Filename)
-			ek := fmt.Sprintf("%p|%p|%s:%d", callerObj, used, rel, pos.Line)
+			ek := fmt.Sprintf("%s|%s|%s:%d", callerKey, usedKey, rel, pos.Line)
 			if seenEdge[ek] {
 				continue
 			}
 			seenEdge[ek] = true
-			rev[used] = append(rev[used], callerEdge{
+			rev[usedKey] = append(rev[usedKey], callerEdge{
+				callerKey:  callerKey,
 				callerObj:  callerObj,
 				callerName: callerName,
 				calleeObj:  used,
@@ -187,16 +256,21 @@ func analyzeObjectWithIndex(ws *loader.Workspace, obj types.Object, opts Options
 		AffectedTests: nil,
 	}
 
-	// Build a set of equivalent target objects (e.g., concrete method + matching interface methods).
-	targetObjs := collectEquivalentObjects(pkgs, obj)
+	// Build a set of equivalent canonical keys (e.g., concrete method + matching interface methods).
+	targetObjSet := collectEquivalentObjects(pkgs, obj)
+	targetKeys := make(map[string]bool, len(targetObjSet))
+	for to := range targetObjSet {
+		targetKeys[canonicalObjKey(ws, to)] = true
+	}
+	rootKey := canonicalObjKey(ws, obj)
 
 	seenLoc := make(map[string]bool)
 	pkgSet := make(map[string]bool)
 	testSet := make(map[string]bool)
-	directCallerObjs := make(map[types.Object]bool)
+	directCallerKeys := make(map[string]bool)
 
-	for targetObj := range targetObjs {
-		for _, hit := range idx.usesByOp[targetObj] {
+	for tk := range targetKeys {
+		for _, hit := range idx.usesByOp[tk] {
 			pkg := hit.pkg
 			ident := hit.ident
 			pos := ws.Fset.Position(ident.Pos())
@@ -230,8 +304,11 @@ func analyzeObjectWithIndex(ws *loader.Workspace, obj types.Object, opts Options
 			if isTest && encName != "" {
 				testSet[fmt.Sprintf("%s (%s)", encName, rel)] = true
 			}
-			if encObj != nil && encObj != obj {
-				directCallerObjs[encObj] = true
+			if encObj != nil {
+				ek := canonicalObjKey(ws, encObj)
+				if ek != rootKey {
+					directCallerKeys[ek] = true
+				}
 			}
 		}
 	}
@@ -243,8 +320,8 @@ func analyzeObjectWithIndex(ws *loader.Workspace, obj types.Object, opts Options
 		return rep.Refs[i].Line < rep.Refs[j].Line
 	})
 
-	if opts.MaxDepth > 1 && len(directCallerObjs) > 0 {
-		chains, transPkgs, transTests := computeTransitiveCallers(ws, idx.revCalls, directCallerObjs, opts.MaxDepth)
+	if opts.MaxDepth > 1 && len(directCallerKeys) > 0 {
+		chains, transPkgs, transTests := computeTransitiveCallers(ws, idx.revCalls, directCallerKeys, opts.MaxDepth)
 		rep.CallerChains = chains
 		for _, p := range transPkgs {
 			pkgSet[p] = true
@@ -835,6 +912,7 @@ func classifyReference(pkg *packages.Package, file *ast.File, ident *ast.Ident) 
 }
 
 type callerEdge struct {
+	callerKey  string
 	callerObj  types.Object
 	callerName string
 	calleeObj  types.Object
@@ -844,16 +922,16 @@ type callerEdge struct {
 	isTest     bool
 }
 
-func computeTransitiveCallers(ws *loader.Workspace, rev map[types.Object][]callerEdge, direct map[types.Object]bool, maxDepth int) ([]string, []string, []string) {
+func computeTransitiveCallers(ws *loader.Workspace, rev map[string][]callerEdge, direct map[string]bool, maxDepth int) ([]string, []string, []string) {
 	if maxDepth < 2 {
 		return nil, nil, nil
 	}
 
-	visited := make(map[types.Object]bool)
-	frontier := make([]types.Object, 0, len(direct))
-	for o := range direct {
-		visited[o] = true
-		frontier = append(frontier, o)
+	visited := make(map[string]bool)
+	frontier := make([]string, 0, len(direct))
+	for k := range direct {
+		visited[k] = true
+		frontier = append(frontier, k)
 	}
 
 	var chains []string
@@ -862,9 +940,9 @@ func computeTransitiveCallers(ws *loader.Workspace, rev map[types.Object][]calle
 	testSet := make(map[string]bool)
 
 	for hop := 2; hop <= maxDepth && len(frontier) > 0; hop++ {
-		var next []types.Object
-		for _, callee := range frontier {
-			for _, edge := range rev[callee] {
+		var next []string
+		for _, calleeKey := range frontier {
+			for _, edge := range rev[calleeKey] {
 				pkgSet[edge.pkgPath] = true
 				if edge.isTest {
 					testSet[fmt.Sprintf("%s (%s)", edge.callerName, edge.relFile)] = true
@@ -874,9 +952,9 @@ func computeTransitiveCallers(ws *loader.Workspace, rev map[types.Object][]calle
 					seenChain[entry] = true
 					chains = append(chains, entry)
 				}
-				if !visited[edge.callerObj] {
-					visited[edge.callerObj] = true
-					next = append(next, edge.callerObj)
+				if !visited[edge.callerKey] {
+					visited[edge.callerKey] = true
+					next = append(next, edge.callerKey)
 				}
 			}
 		}

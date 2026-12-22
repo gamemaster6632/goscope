@@ -9,7 +9,7 @@
     "internal/slice": ["internal/budget", "internal/impact", "internal/loader"],
     "internal/guard": ["internal/budget", "internal/config", "internal/loader"],
     "internal/refactor": ["internal/budget", "internal/impact", "internal/loader"],
-    "internal/toolexec": ["internal/guard", "internal/loader"],
+    "internal/toolexec": ["internal/config", "internal/guard", "internal/loader"],
     "internal/mcp": [
       "internal/budget",
       "internal/guard",

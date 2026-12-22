@@ -28,15 +28,21 @@ type gitChangeSet struct {
 	deletedFiles   []string
 }
 
-// ChangedGoFiles returns relative paths of modified, staged, and untracked Go files
-// so `goscope check -changed` can gate only touched files in existing large repositories.
-func ChangedGoFiles(dir, baseRef string) (map[string]bool, error) {
+// ChangedSet reports Go files touched in git relative to the Go module directory.
+type ChangedSet struct {
+	Files   map[string]bool
+	Deleted []string
+}
+
+// ChangedGoFiles returns module-relative paths of modified, staged, untracked, and deleted Go files
+// so `goscope check -changed` can gate touched files while still catching build breakage from deletions.
+func ChangedGoFiles(modDir, baseRef string) (ChangedSet, error) {
 	if strings.HasPrefix(strings.TrimSpace(baseRef), "-") {
-		return nil, fmt.Errorf("invalid base ref %q: must not start with '-'", baseRef)
+		return ChangedSet{Files: nil, Deleted: nil}, fmt.Errorf("invalid base ref %q: must not start with '-'", baseRef)
 	}
-	changes, err := collectGitChanges(dir, strings.TrimSpace(baseRef))
+	changes, err := collectGitChanges(modDir, strings.TrimSpace(baseRef))
 	if err != nil {
-		return nil, err
+		return ChangedSet{Files: nil, Deleted: nil}, err
 	}
 	out := make(map[string]bool, len(changes.changedLines)+len(changes.untrackedFiles))
 	for f := range changes.changedLines {
@@ -45,7 +51,10 @@ func ChangedGoFiles(dir, baseRef string) (map[string]bool, error) {
 	for _, f := range changes.untrackedFiles {
 		out[f] = true
 	}
-	return out, nil
+	return ChangedSet{
+		Files:   out,
+		Deleted: changes.deletedFiles,
+	}, nil
 }
 
 // DiffImpact maps git changes (staged, unstaged, untracked, and deleted Go files)
@@ -168,30 +177,40 @@ func DiffImpact(ws *loader.Workspace, baseRef string, opts Options) (string, err
 	return bw.String(), nil
 }
 
-func collectGitChanges(dir, baseRef string) (gitChangeSet, error) {
+func collectGitChanges(modDir, baseRef string) (gitChangeSet, error) {
 	cs := gitChangeSet{
 		changedLines:   make(map[string][]lineSpan),
 		untrackedFiles: nil,
 		deletedFiles:   nil,
 	}
 
+	absModDir, err := filepath.Abs(modDir)
+	if err != nil {
+		return cs, fmt.Errorf("abs modDir: %w", err)
+	}
+	gitRoot, err := resolveGitRoot(absModDir)
+	if err != nil {
+		return cs, err
+	}
+
 	runDiff := func(extraArgs ...string) error {
-		args := append([]string{"diff", "--unified=0", "--no-color"}, extraArgs...)
-		args = append(args, "--", "*.go")
+		// Force standard a/ and b/ prefixes regardless of user's `diff.noprefix` git config.
+		args := []string{"-c", "diff.noprefix=false", "diff", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0", "--no-color"}
+		args = append(args, extraArgs...)
+		args = append(args, "--", ".")
 		cmd := exec.Command("git", args...)
-		cmd.Dir = dir
+		cmd.Dir = absModDir
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("git diff %v: %w (%s)", extraArgs, err, strings.TrimSpace(string(out)))
 		}
-		parseUnifiedDiff(string(out), &cs)
+		parseUnifiedDiff(string(out), gitRoot, absModDir, &cs)
 		return nil
 	}
 
 	if baseRef != "" {
-		// Validate that baseRef is an actual git revision, not a flag or bogus path.
 		verify := exec.Command("git", "rev-parse", "--verify", "--quiet", baseRef+"^{commit}")
-		verify.Dir = dir
+		verify.Dir = absModDir
 		if out, err := verify.CombinedOutput(); err != nil {
 			return cs, fmt.Errorf("invalid git ref %q: %s", baseRef, strings.TrimSpace(string(out)))
 		}
@@ -199,16 +218,13 @@ func collectGitChanges(dir, baseRef string) (gitChangeSet, error) {
 			return cs, err
 		}
 	} else {
-		// Check whether HEAD exists (repositories with no initial commit have no HEAD).
 		hasHead := exec.Command("git", "rev-parse", "--verify", "--quiet", "HEAD")
-		hasHead.Dir = dir
+		hasHead.Dir = absModDir
 		if err := hasHead.Run(); err == nil {
-			// `git diff HEAD` captures BOTH staged and unstaged changes relative to HEAD.
 			if err := runDiff("HEAD"); err != nil {
 				return cs, err
 			}
 		} else {
-			// Initial unborn repository: collect staged + unstaged separately.
 			if err := runDiff("--cached"); err != nil {
 				return cs, err
 			}
@@ -216,16 +232,21 @@ func collectGitChanges(dir, baseRef string) (gitChangeSet, error) {
 				return cs, err
 			}
 		}
+	}
 
-		// Also include untracked `.go` files so newly created Go files are never invisible.
-		lsCmd := exec.Command("git", "ls-files", "--others", "--exclude-standard", "--", "*.go")
-		lsCmd.Dir = dir
-		if out, err := lsCmd.Output(); err == nil {
-			for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-				line = filepath.ToSlash(strings.TrimSpace(line))
-				if line != "" && strings.HasSuffix(line, ".go") {
-					cs.untrackedFiles = append(cs.untrackedFiles, line)
-				}
+	// Always include untracked `.go` files inside this module (both with and without `-base`).
+	lsCmd := exec.Command("git", "ls-files", "--full-name", "--others", "--exclude-standard", "--", "*.go")
+	lsCmd.Dir = absModDir
+	if out, err := lsCmd.Output(); err == nil {
+		seenUntracked := make(map[string]bool)
+		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			if rel, ok := rebaseToModule(gitRoot, absModDir, line); ok && strings.HasSuffix(rel, ".go") && !seenUntracked[rel] {
+				seenUntracked[rel] = true
+				cs.untrackedFiles = append(cs.untrackedFiles, rel)
 			}
 		}
 	}
@@ -235,7 +256,37 @@ func collectGitChanges(dir, baseRef string) (gitChangeSet, error) {
 	return cs, nil
 }
 
-func parseUnifiedDiff(diffText string, cs *gitChangeSet) {
+func resolveGitRoot(dir string) (string, error) {
+	cmd := exec.Command("git", "rev-parse", "--show-toplevel")
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("git rev-parse --show-toplevel: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	root := strings.TrimSpace(string(out))
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return root, nil
+	}
+	return absRoot, nil
+}
+
+// rebaseToModule converts a git-root-relative path into a Go-module-relative forward-slash path.
+// Returns false if the path lies outside absModDir (e.g. sibling module in a monorepo).
+func rebaseToModule(gitRoot, absModDir, gitRelPath string) (string, bool) {
+	full := filepath.Join(gitRoot, filepath.FromSlash(gitRelPath))
+	rel, err := filepath.Rel(absModDir, full)
+	if err != nil {
+		return "", false
+	}
+	slash := filepath.ToSlash(rel)
+	if slash == ".." || strings.HasPrefix(slash, "../") {
+		return "", false
+	}
+	return slash, true
+}
+
+func parseUnifiedDiff(diffText, gitRoot, absModDir string, cs *gitChangeSet) {
 	var curOldFile string
 	var curNewFile string
 	deletedSet := make(map[string]bool)
@@ -245,7 +296,12 @@ func parseUnifiedDiff(diffText string, cs *gitChangeSet) {
 
 	for _, line := range strings.Split(diffText, "\n") {
 		if strings.HasPrefix(line, "--- a/") {
-			curOldFile = filepath.ToSlash(strings.TrimSpace(strings.TrimPrefix(line, "--- a/")))
+			rawOld := strings.TrimSpace(strings.TrimPrefix(line, "--- a/"))
+			if rel, ok := rebaseToModule(gitRoot, absModDir, rawOld); ok {
+				curOldFile = rel
+			} else {
+				curOldFile = ""
+			}
 			curNewFile = ""
 			continue
 		}
@@ -258,7 +314,12 @@ func parseUnifiedDiff(diffText string, cs *gitChangeSet) {
 			continue
 		}
 		if strings.HasPrefix(line, "+++ b/") {
-			curNewFile = filepath.ToSlash(strings.TrimSpace(strings.TrimPrefix(line, "+++ b/")))
+			rawNew := strings.TrimSpace(strings.TrimPrefix(line, "+++ b/"))
+			if rel, ok := rebaseToModule(gitRoot, absModDir, rawNew); ok {
+				curNewFile = rel
+			} else {
+				curNewFile = ""
+			}
 			continue
 		}
 		if curNewFile == "" || !strings.HasSuffix(curNewFile, ".go") {
@@ -278,7 +339,6 @@ func parseUnifiedDiff(diffText string, cs *gitChangeSet) {
 				count = c
 			}
 		}
-		// Pure deletion hunk (`+N,0`): anchor on surrounding line N (if >0) so enclosing decl is still mapped.
 		if count == 0 {
 			if start > 0 {
 				cs.changedLines[curNewFile] = append(cs.changedLines[curNewFile], lineSpan{start: start, end: start})

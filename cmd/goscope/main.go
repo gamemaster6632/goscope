@@ -202,16 +202,19 @@ func runCheck(args []string) int {
 	}
 
 	var onlyFiles map[string]bool
+	filterFiles := false
 	if *changed || *base != "" {
-		onlyFiles, err = impact.ChangedGoFiles(ws.ModuleDir, *base)
+		cs, err := impact.ChangedGoFiles(ws.ModuleDir, *base)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "check error: %v\n", err)
 			return 1
 		}
-		if len(onlyFiles) == 0 {
+		if len(cs.Files) == 0 && len(cs.Deleted) == 0 {
 			fmt.Println("PASS changed_files=0 issues=0")
 			return 0
 		}
+		onlyFiles = cs.Files
+		filterFiles = true
 	}
 
 	disabled := make(map[guard.RuleID]bool)
@@ -227,6 +230,7 @@ func runCheck(args []string) int {
 		MaxBytes:      *maxBytes,
 		DisabledRules: disabled,
 		OnlyFiles:     onlyFiles,
+		FilterFiles:   filterFiles,
 	})
 	fmt.Print(guard.Format(res, *maxBytes))
 	if len(res.Findings) > 0 {

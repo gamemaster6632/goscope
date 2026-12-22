@@ -42,6 +42,7 @@ type Options struct {
 	MaxBytes      int
 	DisabledRules map[RuleID]bool
 	OnlyFiles     map[string]bool
+	FilterFiles   bool
 	Config        *config.Config
 }
 
@@ -107,8 +108,9 @@ func Run(ws *loader.Workspace, opts Options) Result {
 		}
 	}
 
+	filterFiles := opts.FilterFiles || len(opts.OnlyFiles) > 0
 	add := func(f Finding) {
-		if len(opts.OnlyFiles) > 0 && !isMandatoryRule(f.Rule) && !opts.OnlyFiles[f.File] {
+		if filterFiles && !isMandatoryRule(f.Rule) && !opts.OnlyFiles[f.File] {
 			return
 		}
 		if !isMandatoryRule(f.Rule) && disabled[f.Rule] {

@@ -1,6 +1,8 @@
 package toolexec
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -9,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/local/goscope/internal/config"
 	"github.com/local/goscope/internal/guard"
 	"github.com/local/goscope/internal/loader"
 )
@@ -16,8 +19,8 @@ import (
 const internalEnv = "GOSCOPE_INTERNAL"
 
 // RunGate intercepts `go build -toolexec="goscope toolexec" ./...` calls.
-// For `compile` invocations belonging to the current module, it runs goscope's
-// strict consistency checks before allowing the Go compiler to emit object code.
+// It salts `compile -V=full` so prior plain `go build` cache entries cannot bypass enforcement,
+// and runs goscope's strict consistency checks on module packages before compiling.
 func RunGate(args []string) int {
 	if len(args) == 0 {
 		fmt.Fprintln(os.Stderr, "goscope toolexec: missing tool path")
@@ -26,9 +29,14 @@ func RunGate(args []string) int {
 	toolPath := args[0]
 	toolArgs := args[1:]
 
+	// Salt Go's compile tool-ID (`-V=full`) so `go build` cache from non-guarded builds
+	// never causes `go build -toolexec="goscope toolexec"` to skip checking!
+	if isCompileTool(toolPath) && hasFlag(toolArgs, "-V=full") {
+		return runSaltedToolVersion(toolPath, toolArgs)
+	}
+
 	// Guard against recursive invocation when packages.Load invokes `go list`.
 	if os.Getenv(internalEnv) != "1" && isCompileTool(toolPath) {
-		// Prefer TOOLEXEC_IMPORTPATH over `-p` because Go passes `-p main` for executable packages!
 		pkgPath := strings.TrimSpace(os.Getenv("TOOLEXEC_IMPORTPATH"))
 		if pkgPath == "" {
 			pkgPath = extractFlagValue(toolArgs, "-p")
@@ -58,10 +66,21 @@ func RunGate(args []string) int {
 	return 0
 }
 
-// RunGuardedBuild runs goscope's full-module consistency gate once, then executes `go build`.
+// RunGuardedBuild runs goscope's full-module consistency gate (even when invoked from a subdirectory),
+// then executes `go build`.
 func RunGuardedBuild(dir string, goBuildArgs []string, maxBytes int) int {
+	startDir := dir
+	if startDir == "" {
+		startDir = "."
+	}
+	modDir, _ := findModuleRoot(startDir)
+	loadDir := dir
+	if modDir != "" {
+		loadDir = modDir
+	}
+
 	ws, err := loader.Load(loader.Options{
-		Dir:          dir,
+		Dir:          loadDir,
 		Patterns:     []string{"./..."},
 		IncludeTests: true,
 	})
@@ -80,7 +99,7 @@ func RunGuardedBuild(dir string, goBuildArgs []string, maxBytes int) int {
 	goBin := findGoBin()
 	cmdArgs := append([]string{"build"}, goBuildArgs...)
 	cmd := exec.Command(goBin, cmdArgs...)
-	cmd.Dir = ws.ModuleDir
+	cmd.Dir = startDir
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -93,6 +112,29 @@ func RunGuardedBuild(dir string, goBuildArgs []string, maxBytes int) int {
 		return 1
 	}
 	fmt.Printf("BUILD OK (%s)\n", strings.TrimSpace(guard.Format(res, maxBytes)))
+	return 0
+}
+
+func runSaltedToolVersion(toolPath string, toolArgs []string) int {
+	cmd := exec.Command(toolPath, toolArgs...)
+	out, err := cmd.Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return exitErr.ExitCode()
+		}
+		fmt.Fprintf(os.Stderr, "goscope toolexec: %s -V=full: %v\n", toolPath, err)
+		return 1
+	}
+	salt := "goscope-v0.4"
+	if modDir, _ := findModuleRoot("."); modDir != "" {
+		if raw, err := os.ReadFile(filepath.Join(modDir, config.FileName)); err == nil {
+			sum := sha256.Sum256(raw)
+			salt += "-" + hex.EncodeToString(sum[:6])
+		}
+	}
+	trimmed := strings.TrimRight(string(out), "\r\n")
+	fmt.Printf("%s +%s\n", trimmed, salt)
 	return 0
 }
 
@@ -111,7 +153,6 @@ func checkSinglePackage(modDir, pkgPath string) int {
 		IncludeTests: false,
 	})
 	if err != nil {
-		// Fail closed for module packages so loader breakage cannot bypass enforcement.
 		fmt.Fprintf(os.Stderr, "[goscope toolexec] failed to load %s: %v\n", pkgPath, err)
 		return 1
 	}
@@ -127,6 +168,15 @@ func checkSinglePackage(modDir, pkgPath string) int {
 func isCompileTool(toolPath string) bool {
 	base := strings.ToLower(filepath.Base(toolPath))
 	return base == "compile" || base == "compile.exe"
+}
+
+func hasFlag(args []string, want string) bool {
+	for _, a := range args {
+		if a == want {
+			return true
+		}
+	}
+	return false
 }
 
 func extractFlagValue(args []string, flag string) string {

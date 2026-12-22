@@ -529,14 +529,17 @@ func dispatchTool(name string, rawArgs json.RawMessage, defaultDir string, cache
 			return err.Error(), true
 		}
 		var onlyFiles map[string]bool
+		filterFiles := false
 		if a.Changed || a.Base != "" {
-			onlyFiles, err = impact.ChangedGoFiles(ws.ModuleDir, a.Base)
+			cs, err := impact.ChangedGoFiles(ws.ModuleDir, a.Base)
 			if err != nil {
 				return err.Error(), true
 			}
-			if len(onlyFiles) == 0 {
+			if len(cs.Files) == 0 && len(cs.Deleted) == 0 {
 				return "PASS changed_files=0 issues=0\n", false
 			}
+			onlyFiles = cs.Files
+			filterFiles = true
 		}
 		disabled := make(map[guard.RuleID]bool)
 		for _, r := range a.Disable {
@@ -546,6 +549,7 @@ func dispatchTool(name string, rawArgs json.RawMessage, defaultDir string, cache
 			MaxBytes:      a.MaxBytes,
 			DisabledRules: disabled,
 			OnlyFiles:     onlyFiles,
+			FilterFiles:   filterFiles,
 		})
 		maxB := a.MaxBytes
 		if maxB <= 0 {
