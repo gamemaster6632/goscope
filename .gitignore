@@ -5,7 +5,7 @@
 *.dylib
 *.test
 *.out
-goscope
+/goscope
 
 # OS / Editor
 .DS_Store
