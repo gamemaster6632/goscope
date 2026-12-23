@@ -472,6 +472,56 @@ func Handle(s domain.Session, e Event) (domain.Session, error) {
 	}
 	return s, ErrState
 }
+
+//cells StateOptimized|StateRolledBack (via StateAudited), reject, reject, reject
+func StoredOnTheWay(s domain.Session, ok bool, store Store) (domain.Session, error) {
+	if s.State != domain.StateIdle {
+		return s, ErrState
+	}
+	marked := policy.MarkAudited(s)
+	err := store.Save(marked)
+	if err != nil {
+		return policy.Finish(marked, false), nil
+	}
+	return policy.Finish(marked, ok), nil
+}
+
+// Route never looks at the state itself.
+//
+//cells(Start) StateOptimized|StateRolledBack (via StateAudited), reject, reject, reject
+//cells(Stop) same, StateOptimized|StateRolledBack, same, same
+func Route(s domain.Session, e Event, store Store) (domain.Session, error) {
+	switch ev := e.(type) {
+	case Start:
+		next, err := StoredOnTheWay(s, true, store)
+		return next, err
+	case Stop:
+		return OnlyFromAudited(s, ev.OK), nil
+	}
+	return s, ErrState
+}
+
+// RouteAgain hands the event on. Calls are not told which one it is, so its cells hold for both.
+//
+//cells(Start) StateOptimized|StateRolledBack|same (via StateAudited), StateOptimized|StateRolledBack, same, same
+//cells(Stop) StateOptimized|StateRolledBack|same (via StateAudited), StateOptimized|StateRolledBack, same, same
+func RouteAgain(s domain.Session, e Event, store Store) (domain.Session, error) {
+	switch e.(type) {
+	case Start, Stop:
+	}
+	next, err := Route(s, e, store)
+	return next, err
+}
+
+// Count neither looks at the state nor calls anything that does.
+func Count(s domain.Session, e Event) domain.Session {
+	switch e.(type) {
+	case Start:
+		return policy.Touch(s)
+	case Stop:
+	}
+	return s
+}
 `
 
 func TestStateMatrixShowsWhatTheCodeDoes(t *testing.T) {
@@ -489,7 +539,7 @@ func TestStateMatrixShowsWhatTheCodeDoes(t *testing.T) {
 			pending = nil
 		}
 	}
-	if len(want) != 14 {
+	if len(want) != 19 {
 		t.Fatalf("the fixture lists %d columns", len(want))
 	}
 

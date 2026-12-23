@@ -3,6 +3,7 @@
 package kernel
 
 import (
+	"cmp"
 	"go/ast"
 	"go/token"
 	"go/types"
@@ -104,6 +105,7 @@ type Module struct {
 	active map[string]bool      // functions being interpreted
 	fuel   int                  // statements the current question may still interpret
 	ids    map[types.Object]int // numbers of the local variables, module-wide
+	locals []types.Object       // the variables by number, starting with 1
 	steady map[string]bool      // whether a pure function is deterministic
 }
 
@@ -610,7 +612,7 @@ func (m *Module) ScopeErrors() []string {
 		if !ok {
 			continue
 		}
-		matches, withMethod := 0, 0
+		matches, withMethod, misfit := 0, 0, ""
 		for _, tp := range reach {
 			if pkg != "" && m.Rel(tp.Path()) != pkg {
 				continue
@@ -627,6 +629,7 @@ func (m *Module) ScopeErrors() []string {
 			for i := range it.NumMethods() {
 				if it.Method(i).Name() == method {
 					withMethod++
+					misfit = cmp.Or(misfit, m.outcomeMisfit(it.Method(i)))
 				}
 			}
 		}
@@ -637,6 +640,8 @@ func (m *Module) ScopeErrors() []string {
 			out = append(out, "ports key \""+key+"\": interface "+iface+" has no method "+method)
 		case matches > 1 && pkg == "":
 			out = append(out, "ports key \""+key+"\" is ambiguous; qualify it as \"rel/pkg."+key+"\"")
+		case misfit != "" && m.Cfg.Ports[key].Outcome == config.OutcomeThreeValued:
+			out = append(out, "ports key \""+key+"\" is three_valued, but "+misfit+"; its rejected and unknown outcomes could not be followed")
 		}
 	}
 	for _, key := range keys {
@@ -649,6 +654,25 @@ func (m *Module) ScopeErrors() []string {
 		}
 	}
 	return out
+}
+
+// outcomeMisfit says why a method does not report its outcome as one of exactly three constants.
+func (m *Module) outcomeMisfit(method *types.Func) string {
+	sig, ok := method.Type().(*types.Signature)
+	if !ok {
+		return ""
+	}
+	for i := range sig.Results().Len() {
+		o := m.OutcomeOf(sig.Results().At(i).Type())
+		if o == nil {
+			continue
+		}
+		if enum := m.EnumOf(o.Done.Type()); enum != nil && len(enum.Members) > 3 {
+			return m.TypeString(enum.Named) + " has constants besides *Done, *Rejected, and *Unknown"
+		}
+		return ""
+	}
+	return method.Name() + " returns no enum of this module with the constants *Done, *Rejected, and *Unknown"
 }
 
 func (m *Module) hasPortMethod(key string) bool {

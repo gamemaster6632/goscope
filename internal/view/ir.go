@@ -3,7 +3,7 @@
 package view
 
 // IRVersion changes whenever canonical forms change; snapshots of other versions are not comparable.
-const IRVersion = 2
+const IRVersion = 3
 
 // Program is the Semantic IR of every logic and pure package of one module snapshot.
 //
@@ -46,6 +46,8 @@ type FuncView struct {
 	DeclaredErrors  []string   `json:"declared_errors"`
 	HasErrors       bool       `json:"has_declared_errors"`
 	InferredErrors  []string   `json:"inferred_errors"`
+	// ConditionalUndo lists the compensations that only some of the executions without a failure run.
+	ConditionalUndo []string `json:"conditional_undo"`
 
 	Failures   []FailureRow `json:"failures"`
 	Violations []Violation  `json:"violations"`
@@ -95,7 +97,10 @@ type FailureRow struct {
 	Committed []string `json:"committed"`
 	Unknown   []string `json:"unknown"`
 	Undo      string   `json:"undo"`
+	Residue   []string `json:"residue"` // the part of Committed that was not taken back
+	Lands     []string `json:"lands"`   // states handed back, where the function reports no error
 	Flags     []string `json:"flags"`
+	Site      string   `json:"site"` // canonical form of the failing call or return
 	Canon     string   `json:"canon"`
 }
 

@@ -59,7 +59,7 @@ func (p *Program) canonical() (string, error) {
 		eraseEffect(&f.Effect)
 		for j := range f.Failures {
 			r := &f.Failures[j]
-			r.ID, r.Step, r.Action = "", "", ""
+			r.ID, r.Step, r.Action, r.Undo = "", "", "", "" // Canon has the undo column without local names
 		}
 		sort.Slice(f.Failures, func(a, b int) bool { return f.Failures[a].Canon < f.Failures[b].Canon })
 		for j := range f.Violations {
@@ -98,6 +98,7 @@ type Change struct {
 //goscope:partial
 type Report struct {
 	Changes []Change
+	Risks   []Risk
 	Funcs   int
 	Leaves  int
 }
@@ -125,6 +126,7 @@ func Diff(base, head *Program) (Report, error) {
 	if cb == ch {
 		return rep, nil
 	}
+	rep.Risks = risks(base, head)
 	add := func(unit, id string, lines []string) {
 		if len(lines) > 0 {
 			rep.Changes = append(rep.Changes, Change{Unit: unit, ID: id, Lines: lines})
@@ -221,7 +223,7 @@ func diffFuncs(base, head *Program, add adder) {
 		old[f.ID] = f
 	}
 	seen := make(map[string]bool)
-	for _, f := range head.Funcs {
+	for _, f := range byCause(old, head.Funcs) {
 		seen[f.ID] = true
 		o, ok := old[f.ID]
 		if !ok {
@@ -262,6 +264,7 @@ func diffFunc(a, b FuncView) []string {
 	out = append(out, setDiff("directive ", a.Directives, b.Directives)...)
 	out = append(out, setDiff("inferred effect ", a.InferredEffects, b.InferredEffects)...)
 	out = append(out, setDiff("inferred error ", a.InferredErrors, b.InferredErrors)...)
+	out = append(out, setDiff("conditional undo ", a.ConditionalUndo, b.ConditionalUndo)...)
 
 	was, now := opSequence(a), opSequence(b)
 	if !slices.Equal(was, now) {
@@ -287,7 +290,7 @@ func diffFunc(a, b FuncView) []string {
 	}
 	out = append(out, diffSteps(a.Steps, b.Steps)...)
 
-	row := func(r FailureRow) (string, string) { return r.Canon, "" }
+	row := func(r FailureRow) (string, string) { return r.Canon, strings.Join(r.Lands, "|") }
 	for _, l := range keyed(a.Failures, b.Failures, row, rowLine) {
 		out = append(out, l[:2]+"ledger"+l[2:])
 	}
@@ -415,6 +418,7 @@ func FormatDiff(r Report, baseName string, targets []string, maxBytes int) strin
 	if hidden := len(r.Changes) - len(shown); hidden > 0 {
 		bw.Linef("(%d changed unit(s) outside the requested targets are not shown)", hidden)
 	}
+	formatRisks(bw, r.Risks, targets)
 	// A one-line index first, so truncation can never hide that a unit changed.
 	for _, c := range shown {
 		bw.Linef("* %s (%d)", c.Unit, len(c.Lines))

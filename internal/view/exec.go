@@ -2,10 +2,11 @@ package view
 
 import (
 	"go/ast"
+	"go/constant"
 	"go/token"
 	"go/types"
+	"maps"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -17,7 +18,13 @@ import (
 // forks into success and each of its failure fates; after the first fault later operations
 // succeed, except undo operations, which may fail once more. Predicates it cannot decide are
 // kept verbatim and explored both ways, and each path remembers the pure ones it assumed until a
-// variable they mention is reassigned. Loops are unrolled zero or one time.
+// variable they mention is reassigned. A loop stands for one arbitrary iteration, preceded by what
+// its earlier iterations have committed, or for none at all.
+//
+// A logic function is explored again at each of its call sites, with the arguments and the state it
+// gets there. Its caller continues from every distinct way it comes back, so a failure inside it, a
+// compensation it performs only sometimes, and an error it cannot return in this place are all seen
+// where they matter.
 //
 // For a state matrix the machine starts from one state instead and follows the state values, so
 // every operation may fail, any number of times.
@@ -50,58 +57,70 @@ type value struct {
 	field  string // struct field carrying a three-valued outcome
 }
 
+// fault is the one failure of a path, together with that of an undo it led to. It is never changed
+// in place.
+//
 //goscope:partial
 type fault struct {
 	site      int
 	id        string
-	label     string
+	port      string // the operation that failed
+	label     string // the same as seen from the function: call > port
 	fate      string
-	committed []string
+	committed []*effect
 	unknown   []string
-	second    string // label of an undo that also failed
-	undoneAt  int    // compensations already performed before the fault
+	undoneAt  int  // compensations already performed before the fault
+	undo      bool // the operation is itself a compensation
+
+	second     string // label of an undo that also failed, as seen from the function
+	secondPort string
+	secondFate string
 }
 
+// pstate is one execution path. The slices are shared between paths and never changed in place.
+//
 //goscope:partial
 type pstate struct {
 	env       map[types.Object]value // results of operations
-	path      *kernel.Path           // pure guards assumed so far and, for a matrix, state values
-	committed []string
+	terms     map[types.Object]*term // identities of the values that variables hold
+	visits    map[token.Pos]int      // how often an expression has produced a new value
+	path      *kernel.Path           // pure guards assumed so far, and the values they are about
+	committed []*effect
 	fault     *fault
 	trail     []string
 	trailC    []string
-	undone    []string
+	undone    []undoing
 	observed  bool
-	inLoop    int
+	loops     []*sweep // the loops being executed, outermost first
 
 	ret      string
 	retCanon string
 	errClass string // "ok", "nil", "error", "maybe"
 	exitAt   int    // source line of the terminating return
 
+	hands []kernel.Handed // states handed back, when the function is the one on view
+	exits []kernel.Exit   // ways back to the caller, when the function was called
+	vals  []value         // the returned values
+	outs  []*term         // and their identities
+
 	// State-matrix facts.
-	written     kernel.States // what the path did to the state, unless it returned an error
-	pinned      bool          // the assumed event variant has been bound
-	byDefault   bool          // a default clause took the state or event
-	fellThrough bool          // no clause took it
+	landing     kernel.Landing // where the path leaves the state, unless it returned an error
+	pinned      bool           // the assumed event variant has been bound
+	byDefault   bool           // a default clause took the state or event
+	fellThrough bool           // no clause took it
 }
 
 func (s *pstate) clone() *pstate {
 	c := *s
-	c.env = make(map[types.Object]value, len(s.env))
-	for k, v := range s.env {
-		c.env[k] = v
-	}
+	c.env = maps.Clone(s.env)
+	c.terms = maps.Clone(s.terms)
+	c.visits = maps.Clone(s.visits)
 	c.path = s.path.Clone()
-	c.committed = append([]string(nil), s.committed...)
-	c.trail = append([]string(nil), s.trail...)
-	c.trailC = append([]string(nil), s.trailC...)
-	c.undone = append([]string(nil), s.undone...)
-	if s.fault != nil {
-		f := *s.fault
-		f.unknown = append([]string(nil), s.fault.unknown...)
-		c.fault = &f
-	}
+	c.committed = slices.Clip(s.committed)
+	c.trail = slices.Clip(s.trail)
+	c.trailC = slices.Clip(s.trailC)
+	c.undone = slices.Clip(s.undone)
+	c.loops = slices.Clip(s.loops)
 	return &c
 }
 
@@ -126,46 +145,6 @@ type assumption struct {
 	variant *types.TypeName
 }
 
-// summary is the effect of calling a logic function, as seen by its caller.
-//
-//goscope:partial
-type summary struct {
-	commit  []string
-	undone  []string
-	residue []string
-	unknown []string
-}
-
-type analyzer struct {
-	m         *kernel.Module
-	summaries map[string]*summary
-	pairing   map[string][]string // undo label -> forward labels
-}
-
-func newAnalyzer(m *kernel.Module) *analyzer {
-	a := &analyzer{m: m, summaries: make(map[string]*summary), pairing: make(map[string][]string)}
-	keys := make([]string, 0, len(m.Cfg.Ports))
-	for k := range m.Cfg.Ports {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		spec := m.Cfg.Ports[k]
-		if spec.Kind == config.KindUndo && spec.Compensates != "" {
-			a.pairing[shortLabel(k)] = append(a.pairing[shortLabel(k)], shortLabel(spec.Compensates))
-		}
-	}
-	return a
-}
-
-func shortLabel(key string) string {
-	_, iface, method, ok := config.SplitPortKey(key)
-	if !ok {
-		return key
-	}
-	return iface + "." + method
-}
-
 //goscope:partial
 type machine struct {
 	a         *analyzer
@@ -175,34 +154,43 @@ type machine struct {
 	truncated bool
 	paths     []*pstate
 	undoDecl  []string
+
+	root  *funcCtx // the function on view, whose inputs the values are traced to
+	stack []string // the functions being executed, this one last
+	quiet bool     // follow only executions in which nothing fails
 }
 
 func (a *analyzer) newMachine(x *funcCtx) *machine {
-	var undo []string
-	for _, arg := range kernel.Directives([]*ast.CommentGroup{x.f.Decl.Doc}, "undo") {
-		for _, l := range kernel.List(arg) {
-			undo = append(undo, a.m.ResolveLabel(x.f, l))
-		}
-	}
-	return &machine{a: a, x: x, budget: maxPaths, undoDecl: undo}
+	return &machine{a: a, x: x, budget: maxPaths, undoDecl: a.declaredUndos(x.f), root: x, stack: []string{x.f.Key}}
 }
 
+// run explores the function on its own.
 func (v *machine) run() {
-	if v.x.f.Decl.Body == nil {
-		return
-	}
-	start := &pstate{env: make(map[types.Object]value), path: v.x.flow.NewPath()}
+	start := &pstate{env: make(map[types.Object]value), terms: make(map[types.Object]*term), visits: make(map[token.Pos]int)}
 	if v.assume != nil {
 		start.path = v.assume.entry
+	} else {
+		start.path = v.x.flow.Open()
+	}
+	v.explore(start)
+}
+
+// explore follows every path of the body from its entry.
+func (v *machine) explore(start *pstate) {
+	if v.x.f.Decl.Body == nil {
+		return
 	}
 	v.stmts(v.x.f.Decl.Body.List, start, func(s *pstate, c control) {
 		if c != ctlReturn {
 			s.ret, s.retCanon, s.errClass = "falls off the end", "end", "ok"
-			s.written, _ = v.x.flow.Returned(nil, s.path)
+			v.hand(nil, s)
 		}
 		v.paths = append(v.paths, s)
 	})
 }
+
+// called reports whether a caller continues from the paths of this machine.
+func (v *machine) called() bool { return len(v.stack) > 1 }
 
 // fork reports whether another path may be explored.
 func (v *machine) fork() bool {
@@ -375,7 +363,7 @@ func (v *machine) split(g *kernel.Prop, s *pstate) (yes, no *pstate) {
 func (v *machine) branch(cond ast.Expr, s *pstate, then, els func(*pstate)) {
 	v.inspect(cond, s)
 	g := v.x.flow.Guard(cond)
-	open := v.settled(g, s) == kernel.Undecided
+	open := v.settled(g, s) == kernel.Undecided && v.x.flow.Evident(g, s.path, v.known(s)) == kernel.Undecided
 	yes, no := v.split(g, s)
 	implied := yes == nil || no == nil
 	if !implied && !v.fork() {
@@ -552,8 +540,12 @@ func (v *machine) choose(sel *selection, s *pstate, k cont) {
 		case kernel.No:
 			yes = nil
 		case kernel.Undecided:
-			yes, no = v.split(sel.match(clauses[i]), s)
-			yes.predicate(disp, canon, no == nil)
+			g := sel.match(clauses[i])
+			open := v.x.flow.Evident(g, s.path, v.known(s)) == kernel.Undecided
+			yes, no = v.split(g, s)
+			if open {
+				yes.predicate(disp, canon, no == nil)
+			}
 		}
 		if no != nil && !remains(i+1, no) || yes != nil && no != nil && !v.fork() {
 			no = nil
@@ -568,38 +560,45 @@ func (v *machine) choose(sel *selection, s *pstate, k cont) {
 	try(0, s)
 }
 
-// loop explores zero iterations and one representative iteration.
+// loop explores zero iterations, unless the first one is certain, and one arbitrary iteration.
 func (v *machine) loop(st ast.Stmt, body *ast.BlockStmt, post ast.Stmt, s *pstate, k cont) {
 	var skip *pstate
-	if v.fork() {
+	if !v.enters(st, s) && v.fork() {
 		skip = s.clone()
 	}
-	var prior []string
-	ast.Inspect(body, func(n ast.Node) bool {
-		if call, ok := n.(*ast.CallExpr); ok {
-			if site := v.x.sites[call]; site != nil {
-				for _, label := range v.writesOf(site) {
-					prior = append(prior, label+" (prior iterations)")
-				}
-			}
-		}
-		return true
-	})
-	s.committed = union(s.committed, prior)
-	s.inLoop++
+	sw := &sweep{id: v.visit(st.Pos(), s), held: s.committed}
 	// What the loop changes is not known at the start of an arbitrary iteration.
 	drop := func(moved []types.Object, s *pstate) {
 		for _, o := range moved {
 			delete(s.env, o)
+			name := v.x.nameOf(o)
+			s.terms[o] = &term{key: sw.id + ":" + name, text: o.Name(), canon: name, loops: []string{sw.id}}
 		}
 	}
+	var over *term
+	if r, ok := st.(*ast.RangeStmt); ok {
+		over = v.term(r.X, s)
+	}
 	drop(v.x.flow.EnterLoop(st, s.path), s)
+	if r, ok := st.(*ast.RangeStmt); ok && r.Value != nil {
+		if id, ok := r.Value.(*ast.Ident); ok && v.x.info.ObjectOf(id) != nil {
+			at := &term{key: sw.id + ":at", text: "i", canon: "i", loops: []string{sw.id}}
+			s.terms[v.x.info.ObjectOf(id)] = element(over, at)
+		}
+	}
+	s.loops = append(s.loops, sw)
+	depth := len(s.loops)
+	if prior := v.carried(body, s, sw); len(prior) > 0 {
+		s.committed = append(slices.Clip(s.committed), prior...)
+		sw.commits = prior
+	}
 	v.stmts(body.List, s, func(next *pstate, c control) {
 		if c == ctlReturn {
 			k(next, c)
 			return
 		}
-		next.inLoop--
+		next.loops = next.loops[:depth-1]
+		sw.settle(next)
 		if post != nil {
 			drop(v.x.flow.Havoc(post, next.path), next)
 		}
@@ -610,15 +609,66 @@ func (v *machine) loop(st ast.Stmt, body *ast.BlockStmt, post ast.Stmt, s *pstat
 	}
 }
 
+// enters reports whether the loop certainly runs its body at least once.
+func (v *machine) enters(st ast.Stmt, s *pstate) bool {
+	switch x := st.(type) {
+	case *ast.ForStmt:
+		return x.Cond == nil || v.x.flow.Decide(v.x.flow.Guard(x.Cond), s.path, v.known(s)) == kernel.Yes
+	case *ast.RangeStmt:
+		tv := v.x.info.Types[x.X]
+		if tv.Value != nil {
+			return tv.Value.Kind() == constant.Int && constant.Sign(tv.Value) > 0
+		}
+		if tv.Type != nil {
+			if arr, ok := tv.Type.Underlying().(*types.Array); ok {
+				return arr.Len() > 0
+			}
+		}
+	}
+	return false
+}
+
+// carried lists what an iteration that reaches the next one leaves behind. A branch that returns
+// or breaks out of the loop has no next iteration.
+func (v *machine) carried(body *ast.BlockStmt, s *pstate, sw *sweep) []*effect {
+	var out []*effect
+	quiet, budget := v.quiet, v.budget
+	v.quiet = true
+	v.stmts(body.List, s.clone(), func(next *pstate, c control) {
+		if c != ctlNext && c != ctlContinue {
+			return
+		}
+		for _, e := range next.committed {
+			if slices.Contains(sw.held, e) {
+				continue
+			}
+			before := *e
+			before.prior = sw.id
+			if !slices.ContainsFunc(out, func(o *effect) bool { return o.key() == before.key() }) {
+				out = append(out, &before)
+			}
+		}
+	})
+	v.quiet, v.budget = quiet, budget
+	return out
+}
+
 func (v *machine) forget(target ast.Expr, s *pstate) {
 	for {
 		switch x := ast.Unparen(target).(type) {
 		case *ast.SelectorExpr:
 			target = x.X
 			continue
+		case *ast.IndexExpr:
+			target = x.X
+			continue
+		case *ast.StarExpr:
+			target = x.X
+			continue
 		case *ast.Ident:
 			if obj := v.x.info.ObjectOf(x); obj != nil {
 				delete(s.env, obj)
+				s.terms[obj] = v.opaque(x, s)
 			}
 		}
 		return
@@ -634,15 +684,17 @@ func (v *machine) assign(lhs, rhs []ast.Expr, tok token.Token, s *pstate, k cont
 			}
 		}
 	}
-	values := make([]value, len(lhs))
-	for i := range lhs {
+	values, terms := make([]value, len(lhs)), make([]*term, len(lhs))
+	for i, l := range lhs {
 		if len(lhs) == len(rhs) && (tok == token.ASSIGN || tok == token.DEFINE) {
-			values[i] = v.valueOf(rhs[i], s)
+			values[i], terms[i] = v.valueOf(rhs[i], s), v.term(rhs[i], s)
+		} else {
+			terms[i] = v.opaque(l, s)
 		}
 	}
 	v.follow(v.x.flow.Assign(lhs, rhs, tok, s.path), s, func(s *pstate) {
 		for i, l := range lhs {
-			v.bind(l, values[i], s)
+			v.bind(l, values[i], terms[i], s)
 		}
 		k(s, ctlNext)
 	})
@@ -663,10 +715,10 @@ func (v *machine) follow(paths []*kernel.Path, s *pstate, next func(*pstate)) {
 	}
 }
 
-func (v *machine) bind(l ast.Expr, val value, s *pstate) {
+func (v *machine) bind(l ast.Expr, val value, t *term, s *pstate) {
 	if id, ok := l.(*ast.Ident); ok {
 		if obj := v.x.info.ObjectOf(id); obj != nil {
-			s.env[obj] = val
+			s.env[obj], s.terms[obj] = val, t
 		}
 		return
 	}
@@ -696,15 +748,39 @@ func (v *machine) ret(n *ast.ReturnStmt, s *pstate, k cont) {
 			s.errClass = v.classifyError(n.Results[last], s)
 		}
 	}
+	v.hand(n.Results, s)
+	k(s, ctlReturn)
+}
+
+// hand records what the path passes on to whoever called the function.
+func (v *machine) hand(results []ast.Expr, s *pstate) {
+	if v.called() {
+		s.exits = v.x.flow.Leave(results, s.path)
+		s.vals, s.outs = nil, nil
+		for _, r := range results {
+			out := &term{key: "error", text: v.x.src(r), canon: v.x.canon.String(r)}
+			if tv := v.x.info.Types[r]; tv.Type == nil || !kernel.IsError(tv.Type) && !tv.IsNil() {
+				out = v.term(r, s)
+			}
+			s.vals, s.outs = append(s.vals, v.valueOf(r, s)), append(s.outs, out)
+		}
+		return
+	}
 	var failed kernel.Truth
-	switch s.written, failed = v.x.flow.Returned(n.Results, s.path); failed {
+	s.landing, failed = v.x.flow.Returned(results, s.path)
+	if v.assume == nil {
+		s.hands = v.x.flow.Hands(results, s.path, v.a.isState)
+	}
+	if s.errClass == "ok" {
+		return
+	}
+	switch failed {
 	case kernel.Yes:
 		s.errClass = "error"
 	case kernel.No:
 		s.errClass = "nil"
 	case kernel.Undecided:
 	}
-	k(s, ctlReturn)
 }
 
 func (v *machine) classifyError(e ast.Expr, s *pstate) string {
@@ -855,22 +931,16 @@ func (v *machine) leavesUnknown(site *opSite, sh shape, fate string) bool {
 	return false
 }
 
-// writesOf lists the effects a successful execution of the site commits.
-func (v *machine) writesOf(site *opSite) []string {
+// writes reports whether a successful execution of the operation commits an effect.
+func (v *machine) writes(site *opSite, sh shape) bool {
 	switch site.cls.Kind {
 	case kernel.CallPort:
-		sh := v.shapeOf(site)
-		if sh.declared && (sh.contract.Kind == config.KindRead || sh.contract.Kind == config.KindUndo) {
-			return nil
-		}
-		return []string{site.label}
-	case kernel.CallLogic:
-		return v.a.summaryOf(site.cls.Key).commit
+		return !sh.declared || sh.contract.Kind != config.KindRead && sh.contract.Kind != config.KindUndo
 	case kernel.CallDynamic, kernel.CallUnknown:
-		return []string{site.label}
-	case kernel.CallFallibleLeaf, kernel.CallConversion, kernel.CallBuiltin, kernel.CallLeaf, kernel.CallForbidden:
+		return true
+	case kernel.CallLogic, kernel.CallFallibleLeaf, kernel.CallConversion, kernel.CallBuiltin, kernel.CallLeaf, kernel.CallForbidden:
 	}
-	return nil
+	return false
 }
 
 func (v *machine) isUndo(site *opSite) bool {
@@ -881,81 +951,95 @@ func (v *machine) isUndo(site *opSite) bool {
 	if ok {
 		return spec.Kind == config.KindUndo
 	}
-	for _, u := range v.undoDecl {
-		if u == site.label {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(v.undoDecl, site.label)
 }
 
-func (v *machine) compensate(undo string, s *pstate) {
-	targets := v.a.pairing[undo]
-	iface := ""
-	if len(targets) == 0 {
-		if dot := strings.LastIndexByte(undo, '.'); dot >= 0 {
-			iface = undo[:dot+1]
-		}
-	}
-	kept := s.committed[:0:0]
-	for _, c := range s.committed {
-		base, prior := strings.CutSuffix(c, " (prior iterations)")
-		hit := iface != "" && strings.HasPrefix(base, iface)
-		for _, t := range targets {
-			hit = hit || base == t
-		}
-		// Only a compensating loop can reverse effects of earlier iterations.
-		if hit && (!prior || s.inLoop > 0) {
-			continue
-		}
-		kept = append(kept, c)
-	}
-	s.committed = kept
-}
+// id names an operation site across functions.
+func (v *machine) id(site *opSite) string { return v.x.f.Key + "#" + strconv.Itoa(site.n) }
 
-func (v *machine) succeed(site *opSite, s *pstate) {
+// succeed books an operation that has done its work. result names the values it returned.
+func (v *machine) succeed(site *opSite, sh shape, result string, s *pstate) {
 	switch {
 	case v.isUndo(site):
-		v.compensate(site.label, s)
-		s.undone = append(s.undone, site.label)
-	case site.cls.Kind == kernel.CallLogic:
-		sum := v.a.summaryOf(site.cls.Key)
-		s.committed = union(s.committed, sum.commit)
-		for _, u := range sum.undone {
-			v.compensate(u, s)
-			s.undone = append(s.undone, u)
+		v.compensate(site, sh.sig, s)
+		s.undone = append(s.undone, undoing{label: site.label, maybe: false})
+	case v.writes(site, sh):
+		e := &effect{label: site.label, site: site, sig: sh.sig, result: result}
+		if v.a.reversible(site.label) {
+			e.args = v.terms(site.call.Args, s)
+		} else {
+			e.result, e.stores = "", v.storedState(site, s)
+			// Nothing else ever tells two of them apart.
+			if slices.ContainsFunc(s.committed, func(o *effect) bool { return o.key() == e.key() }) {
+				return
+			}
 		}
-	default:
-		s.committed = union(s.committed, v.writesOf(site))
+		s.committed = append(s.committed, e)
 	}
 }
 
-func (v *machine) results(site *opSite, sh shape, lhs []ast.Expr, fate string, s *pstate) {
-	if sh.sig == nil || sh.sig.Results().Len() != len(lhs) {
-		for _, l := range lhs {
-			v.bind(l, value{}, s)
+// storedState names the state that an operation is given to store, if it is certain.
+func (v *machine) storedState(site *opSite, s *pstate) string {
+	out := ""
+	for _, h := range v.x.flow.Hands(site.call.Args, s.path, v.a.isState) {
+		if len(h.Writes) != 1 || h.Unknown || h.Unchanged {
+			return ""
 		}
-		return
+		out = stateKey(h.Enum, h.Writes[0])
 	}
-	id := strconv.Itoa(site.n)
+	return out
+}
+
+// results binds what an operation returns under the given fate.
+func (v *machine) results(site *opSite, sh shape, lhs []ast.Expr, fate, result string, s *pstate) {
+	loops := s.within()
 	for i, l := range lhs {
 		val := value{}
-		switch i {
-		case sh.errAt:
-			val = value{kind: valError, op: id, failed: fate == fateError}
-		case sh.outAt:
-			val = value{kind: valOutcome, op: id, field: sh.outcome.Field}
-			switch fate {
-			case "":
-				val.val = sh.outcome.Done.Val().ExactString()
-			case fateRejected:
-				val.val = sh.outcome.Rejected.Val().ExactString()
-			case fateUnknown:
-				val.val = sh.outcome.Unknown.Val().ExactString()
-			}
+		if sh.sig != nil && sh.sig.Results().Len() == len(lhs) {
+			val = sh.result(v.id(site), i, fate)
 		}
-		v.bind(l, val, s)
+		canon := v.x.canon.String(l)
+		v.bind(l, val, &term{key: result + "." + strconv.Itoa(i), text: v.x.src(l), canon: canon, loops: loops}, s)
 	}
+}
+
+// result is the value at one result position under the given fate.
+func (sh shape) result(id string, i int, fate string) value {
+	switch i {
+	case sh.errAt:
+		return value{kind: valError, op: id, failed: fate == fateError}
+	case sh.outAt:
+		val := value{kind: valOutcome, op: id, field: sh.outcome.Field}
+		if c := sh.constant(fate); c != nil {
+			val.val = c.Val().ExactString()
+		}
+		return val
+	}
+	return value{}
+}
+
+// constant is the outcome that stands for a fate.
+func (sh shape) constant(fate string) *types.Const {
+	switch fate {
+	case "":
+		return sh.outcome.Done
+	case fateRejected:
+		return sh.outcome.Rejected
+	case fateUnknown:
+		return sh.outcome.Unknown
+	}
+	return nil
+}
+
+// failing describes the fate of a compensation in the action column.
+func failing(fate string) string {
+	switch fate {
+	case fateRejected:
+		return " REJECTED"
+	case fateUnknown:
+		return " UNKNOWN"
+	}
+	return " FAILS"
 }
 
 func (v *machine) operate(site *opSite, lhs []ast.Expr, s *pstate, k cont) {
@@ -963,8 +1047,18 @@ func (v *machine) operate(site *opSite, lhs []ast.Expr, s *pstate, k cont) {
 	for _, a := range site.call.Args {
 		v.observe(v.valueOf(a, s), s)
 	}
+	if v.assume == nil {
+		v.a.m.Refuel()
+		if site.cls.Kind == kernel.CallLogic {
+			if f, entry := v.x.flow.Enter(site.call, s.path); f != nil && !slices.Contains(v.stack, f.Key) {
+				v.invoke(site, sh, f, entry, lhs, s, k)
+				return
+			}
+		}
+	}
 	exits := v.x.flow.Exits(site.call, s.path)
 	text := site.label + "(" + site.args + ")"
+	result := v.visit(site.call.Pos(), s)
 	finish := func(s *pstate, fate string) {
 		var after []*kernel.Path
 		for _, e := range exits {
@@ -975,7 +1069,7 @@ func (v *machine) operate(site *opSite, lhs []ast.Expr, s *pstate, k cont) {
 			}
 		}
 		v.follow(after, s, func(s *pstate) {
-			v.results(site, sh, lhs, fate, s)
+			v.results(site, sh, lhs, fate, result, s)
 			k(s, ctlNext)
 		})
 	}
@@ -991,43 +1085,38 @@ func (v *machine) operate(site *opSite, lhs []ast.Expr, s *pstate, k cont) {
 		return
 	}
 
-	if s.fault == nil {
-		for _, fate := range sh.fates() {
-			if !v.fork() {
-				break
-			}
-			f := s.clone()
-			f.fault = &fault{site: site.n, id: strconv.Itoa(site.n), label: site.label, fate: fate, committed: append([]string(nil), f.committed...), undoneAt: len(f.undone)}
-			if v.leavesUnknown(site, sh, fate) {
-				f.fault.unknown = []string{site.label}
-			}
-			if site.cls.Kind == kernel.CallLogic {
-				sum := v.a.summaryOf(site.cls.Key)
-				f.committed = union(f.committed, sum.residue)
-				f.fault.committed = union(f.fault.committed, sum.residue)
-				f.fault.unknown = union(f.fault.unknown, sum.unknown)
-			}
-			finish(f, fate)
-		}
-		v.succeed(site, s)
-		finish(s, "")
-		return
+	fates := sh.fates()
+	// After a fault only a compensation may fail, and only one of them.
+	if v.quiet || s.fault != nil && (!v.isUndo(site) || s.fault.second != "") {
+		fates = nil
 	}
-
-	// A compensation that itself fails leaves its target committed.
-	if v.isUndo(site) && s.fault.second == "" && sh.errAt >= 0 && v.fork() {
+	for _, fate := range fates {
+		if !v.fork() {
+			break
+		}
 		f := s.clone()
-		f.fault.second = site.label
-		f.trail = append(f.trail, text+" FAILS")
-		f.trailC = append(f.trailC, site.canon+" FAILS")
-		if v.leavesUnknown(site, sh, fateError) {
-			f.fault.unknown = union(f.fault.unknown, []string{site.label})
+		var unknown []string
+		if v.leavesUnknown(site, sh, fate) {
+			unknown = []string{site.label}
 		}
-		finish(f, fateError)
+		if s.fault == nil {
+			f.fault = &fault{site: site.n, id: v.id(site), port: site.label, label: site.label, fate: fate, committed: f.committed, unknown: unknown, undoneAt: len(f.undone), undo: v.isUndo(site)}
+		} else {
+			// A compensation that itself fails leaves its target committed.
+			both := *s.fault
+			both.second, both.secondPort, both.secondFate = site.label, site.label, fate
+			both.unknown = union(both.unknown, unknown)
+			f.fault = &both
+			f.trail = append(f.trail, text+failing(fate))
+			f.trailC = append(f.trailC, site.canon+failing(fate))
+		}
+		finish(f, fate)
 	}
-	s.trail = append(s.trail, text)
-	s.trailC = append(s.trailC, site.canon)
-	v.succeed(site, s)
+	if s.fault != nil {
+		s.trail = append(s.trail, text)
+		s.trailC = append(s.trailC, site.canon)
+	}
+	v.succeed(site, sh, result, s)
 	finish(s, "")
 }
 
@@ -1039,54 +1128,14 @@ func (sh shape) allows(e kernel.Exit, fate string, p *kernel.Path) bool {
 	if e.Failed == kernel.Yes || sh.outcome == nil {
 		return e.Failed != kernel.Yes
 	}
-	c := sh.outcome.Done
-	switch fate {
-	case fateRejected:
-		c = sh.outcome.Rejected
-	case fateUnknown:
-		c = sh.outcome.Unknown
-	}
-	return p.MayReturn(e, sh.outAt, sh.outcome, c)
-}
-
-// summaryOf computes what a logic callee leaves behind on success and on failure.
-func (a *analyzer) summaryOf(key string) *summary {
-	if s, ok := a.summaries[key]; ok {
-		return s
-	}
-	out := &summary{}
-	a.summaries[key] = out // recursion (already a violation) sees an empty summary
-	f := a.m.Func(key)
-	if f == nil || f.Decl.Body == nil {
-		return out
-	}
-	v := a.newMachine(newFuncCtx(a.m, f))
-	v.run()
-	for _, p := range v.paths {
-		switch {
-		case p.fault == nil && p.errClass != "error":
-			out.commit = union(out.commit, p.committed)
-			out.undone = union(out.undone, p.undone)
-		case p.errClass == "error" || p.errClass == "maybe":
-			out.residue = union(out.residue, p.committed)
-			if p.fault != nil {
-				out.unknown = union(out.unknown, p.fault.unknown)
-			}
-		}
-	}
-	return out
+	return p.MayReturn(e, sh.outAt, sh.outcome, sh.constant(fate))
 }
 
 // union appends the members of b missing from a, preserving first-occurrence order.
 func union(a, b []string) []string {
 	out := append([]string(nil), a...)
-	seen := make(map[string]bool, len(out))
-	for _, x := range out {
-		seen[x] = true
-	}
 	for _, x := range b {
-		if !seen[x] {
-			seen[x] = true
+		if !slices.Contains(out, x) {
 			out = append(out, x)
 		}
 	}

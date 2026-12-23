@@ -11,10 +11,12 @@ import (
 	"testing"
 )
 
-const fixture = "testdata/v06bugs"
+const (
+	fixture     = "testdata/v06bugs"
+	bug6Fixture = "testdata/v06bug6"
+)
 
-// goscope builds the tool from this repository and returns a function that runs it on the fixture.
-func goscope(t *testing.T) func(args ...string) string {
+func buildGoscope(t *testing.T) string {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "goscope.exe")
 	build := exec.Command("go", "build", "-o", bin, "./cmd/goscope")
@@ -22,6 +24,14 @@ func goscope(t *testing.T) func(args ...string) string {
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build goscope: %v\n%s", err, out)
 	}
+	return bin
+}
+
+// goscope builds the tool from this repository and returns a function that runs it and expects it to
+// succeed.
+func goscope(t *testing.T) func(args ...string) string {
+	t.Helper()
+	bin := buildGoscope(t)
 	return func(args ...string) string {
 		t.Helper()
 		out, err := exec.Command(bin, args...).Output()
@@ -38,6 +48,7 @@ func goscope(t *testing.T) func(args ...string) string {
 
 type ledgerRow struct {
 	ID        string   `json:"id"`
+	Step      string   `json:"step"`
 	Committed []string `json:"committed"`
 	Unknown   []string `json:"unknown"`
 	Undo      string   `json:"undo"`
@@ -45,13 +56,13 @@ type ledgerRow struct {
 }
 
 func (r ledgerRow) String() string {
-	return strings.Join([]string{r.ID, strings.Join(r.Committed, ","), strings.Join(r.Unknown, ","), r.Undo, strings.Join(r.Flags, ",")}, " | ")
+	return strings.Join([]string{r.ID, r.Step, strings.Join(r.Committed, ","), strings.Join(r.Unknown, ","), r.Undo, strings.Join(r.Flags, ",")}, " | ")
 }
 
-// TestV06Bugs pins the ledgers that goscope v0.6 prints for the functions in testdata/v06bugs. They
-// are wrong, or silent, in the way that truth describes. A failure here means that goscope changed:
-// if a bug is fixed, assert the correct rows instead and update DOGFOOD_FEEDBACK.md.
-func TestV06Bugs(t *testing.T) {
+// TestV06BugsAreFixed asserts the complete ledgers of the functions in testdata/v06bugs. Goscope v0.6
+// got each of them wrong, or left out rows, in the way that was describes; an empty was marks a
+// control or a limit that the README documents. DOGFOOD_FEEDBACK.md has the history.
+func TestV06BugsAreFixed(t *testing.T) {
 	run := goscope(t)
 	if out := run("check", "-dir", fixture, "./..."); !strings.Contains(out, "issues=0") {
 		t.Fatalf("the fixture must pass check, or its ledgers prove nothing:\n%s", out)
@@ -74,72 +85,98 @@ func TestV06Bugs(t *testing.T) {
 		ledgers[f.Name] = rows
 	}
 
-	// Rows read: id | committed | unknown | undo | flags.
+	// Rows read: id | step | committed | unknown | undo | flags.
 	for _, tc := range []struct {
-		fn, truth string
-		today     []string
+		fn, was string
+		rows    []string
 	}{
-		{"Bug1TwoRenames", "3.E leaves the first rename in place: NONE(Store.Rename) is missing", []string{
-			"1.E |  |  | - | ",
-			"2.E | Store.Rename |  | NONE(Store.Rename) | ",
-			"3.E | Store.Rename |  | Store.RenameBack | ",
-			"3.E+E | Store.Rename | Store.RenameBack | NONE(Store.Rename) | ",
+		{"Bug1TwoRenames", "3.E hid that the first rename stays in place", []string{
+			"1.E | Store.Rename |  |  | - | ",
+			"2.E | Store.Rename | Store.Rename |  | NONE(Store.Rename) | ",
+			"3.E | Store.Commit | Store.Rename |  | Store.RenameBack; NONE(Store.Rename(\"live\", \"backup\")) | ",
+			"3.E+E | Store.Commit then Store.RenameBack | Store.Rename | Store.RenameBack | NONE(Store.Rename) | ",
 		}},
-		{"Bug2RevertsOnlyCurrent", "1.R and 1.U leave earlier iterations applied: NONE(... (prior iterations)) is missing", []string{
-			"1.R | Store.Apply (prior iterations) |  | Store.Revert | ",
-			"1.U | Store.Apply (prior iterations) | Store.Apply | Store.Revert | ",
-			"1.R+E | Store.Apply (prior iterations) | Store.Revert | NONE(Store.Apply (prior iterations)) | ",
-			"1.U+E | Store.Apply (prior iterations) | Store.Apply,Store.Revert | NONE(Store.Apply (prior iterations)) | ",
+		{"Bug2RevertsOnlyCurrent", "1.R and 1.U hid that earlier iterations stay applied", []string{
+			"1.R | Store.Apply | Store.Apply (prior iterations) |  | Store.Revert; NONE(Store.Apply (prior iterations)) | ",
+			"1.U | Store.Apply | Store.Apply (prior iterations) | Store.Apply | Store.Revert; NONE(Store.Apply (prior iterations)) | ",
+			"1.R+E | Store.Apply then Store.Revert | Store.Apply (prior iterations) | Store.Revert | NONE(Store.Apply (prior iterations)) | ",
+			"1.U+E | Store.Apply then Store.Revert | Store.Apply (prior iterations) | Store.Apply,Store.Revert | NONE(Store.Apply (prior iterations)) | ",
 		}},
-		{"Bug2FullReverse", "1.R~2 is impossible: the reverse loop runs once per prior iteration", []string{
-			"1.R~1 | Store.Apply (prior iterations) |  | Store.Revert | ",
-			"1.R~2 | Store.Apply (prior iterations) |  | NONE(Store.Apply (prior iterations)) | ",
-			"1.U | Store.Apply (prior iterations) | Store.Apply | NONE(Store.Apply (prior iterations)) | ",
-			"1.R+E | Store.Apply (prior iterations) | Store.Revert | NONE(Store.Apply (prior iterations)) | ",
+		// Limit 2b: 1.R~2 cannot happen, because the reverse loop runs once per earlier iteration.
+		{"Bug2FullReverse", "", []string{
+			"1.R~1 | Store.Apply | Store.Apply (prior iterations) |  | Store.Revert | ",
+			"1.R~2 | Store.Apply | Store.Apply (prior iterations) |  | NONE(Store.Apply (prior iterations)) | ",
+			"1.U | Store.Apply | Store.Apply (prior iterations) | Store.Apply | NONE(Store.Apply (prior iterations)) | ",
+			"1.R+E | Store.Apply then Store.Revert | Store.Apply (prior iterations) | Store.Revert | NONE(Store.Apply (prior iterations)) | ",
 		}},
-		{"Bug3ConditionalUndo", "2.E keeps the rename when dirty is false, and no 2.E+E row shows the callee's undo failing", []string{
-			"1.E |  |  | - | ",
-			"2.E | Store.Rename |  | Store.RenameBack | ",
+		{"Bug3ConditionalUndo", "2.E hid that the rename may stay, and that the undo in the callee may fail", []string{
+			"1.E | Store.Rename |  |  | - | ",
+			"2.E~1 | Store.Commit | Store.Rename |  | NONE(Store.Rename) | ",
+			"2.E~2 | Store.Commit | Store.Rename |  | Store.RenameBack | ",
+			"2.E+E | Store.Commit then txn.undoIf > Store.RenameBack | Store.Rename | Store.RenameBack | NONE(Store.Rename) | ",
 		}},
-		{"Bug4HiddenUnknown", "2.E may follow an unknown Store.Apply, which it lists as committed", []string{
-			"1.E |  |  | - | ",
-			"2.E | Store.Apply |  | NONE(Store.Apply) | ",
+		{"Bug4HiddenUnknown", "no row said that Store.Apply may be unknown when Store.Commit runs", []string{
+			"1.R | txn.park > Store.Apply |  |  | - | ",
+			"1.U | txn.park > Store.Apply |  | Store.Apply | - | CONTINUES(Store.Commit)",
+			"2.E | Store.Commit | Store.Apply |  | NONE(Store.Apply) | ",
 		}},
-		{"Bug5Reprobe", "after 1.U the probe may also answer Rejected or Unknown, or fail", []string{
-			"1.R |  |  | - | ",
-			"1.U |  | Store.Apply | - | SWALLOWED",
+		// Limit 5: after 1.U the probe may also answer Rejected or Unknown, or fail.
+		{"Bug5Reprobe", "", []string{
+			"1.R | Store.Apply |  |  | - | ",
+			"1.U | Store.Apply |  | Store.Apply | - | SWALLOWED,UNKNOWN-IGNORED",
 		}},
-		{"Bug5TwoUndos", "no row shows both undos failing", []string{
-			"1.E |  |  | - | ",
-			"2.R | Store.Rename |  | NONE(Store.Rename) | ",
-			"2.U | Store.Rename | Store.Apply | NONE(Store.Rename) | ",
-			"3.E | Store.Rename,Store.Apply |  | Store.Revert,Store.RenameBack | ",
-			"3.E+E~1 | Store.Rename,Store.Apply | Store.RenameBack | Store.Revert; NONE(Store.Rename) | ",
-			"3.E+E~2 | Store.Rename,Store.Apply | Store.Revert | Store.RenameBack; NONE(Store.Apply) | ",
+		// Limit 5: both undos may fail.
+		{"Bug5TwoUndos", "", []string{
+			"1.E | Store.Rename |  |  | - | ",
+			"2.R | Store.Apply | Store.Rename |  | NONE(Store.Rename) | ",
+			"2.U | Store.Apply | Store.Rename | Store.Apply | NONE(Store.Rename) | ",
+			"3.E | Store.Commit | Store.Rename,Store.Apply |  | Store.Revert,Store.RenameBack | ",
+			"3.E+E~1 | Store.Commit then Store.RenameBack | Store.Rename,Store.Apply | Store.RenameBack | Store.Revert; NONE(Store.Rename) | ",
+			"3.E+E~2 | Store.Commit then Store.Revert | Store.Rename,Store.Apply | Store.Revert | Store.RenameBack; NONE(Store.Apply) | ",
 		}},
-		{"Bug6RenamedSuccess", "1.R and 1.U are missing, and a rejected Apply is listed as committed", []string{
-			"exit~1 | Renamed.Apply |  | NONE(Renamed.Apply) | ",
-			"exit~2 | Renamed.Apply |  | NONE(Renamed.Apply) | ",
+		{"Bug7UndoOutcome", "no row showed Refs.Restore being rejected or ending unknown", []string{
+			"1.R | Refs.Advance |  |  | - | ",
+			"1.U | Refs.Advance |  | Refs.Advance | - | ",
+			"2.E | Store.Commit | Refs.Advance |  | Refs.Restore | ",
+			"2.E+R | Store.Commit then Refs.Restore | Refs.Advance |  | NONE(Refs.Advance) | ",
+			"2.E+U | Store.Commit then Refs.Restore | Refs.Advance | Refs.Restore | NONE(Refs.Advance) | ",
 		}},
-		{"Bug7UndoOutcome", "no row shows Refs.Restore being rejected or ending unknown", []string{
-			"1.R |  |  | - | ",
-			"1.U |  | Refs.Advance | - | ",
-			"2.E | Refs.Advance |  | Refs.Restore | ",
+		{"Bug8ImpossibleError", "the only row was for an error that cannot happen here", []string{
+			"1.R | txn.onlyReady > Store.Apply |  |  | - | ",
+			"1.U | txn.onlyReady > Store.Apply |  | Store.Apply | - | ",
 		}},
-		{"Bug8ImpossibleError", "1.E is impossible, and an unknown Store.Apply has no row", []string{
-			"1.E |  |  | - | ",
+		{"Bug9SilentCallee", "the ledger was empty", []string{
+			"1.E | txn.commitOrPark > Store.Commit |  |  | - | ",
 		}},
-		{"Bug9SilentCallee", "the failed Store.Commit has no row", []string{}},
 	} {
 		t.Run(tc.fn, func(t *testing.T) {
 			rows, found := ledgers[tc.fn]
 			if !found {
 				t.Fatalf("%s is not in the view", tc.fn)
 			}
-			if !slices.Equal(rows, tc.today) {
-				t.Errorf("the ledger changed.\ngot:\n  %s\nv0.6:\n  %s\ntruth: %s",
-					strings.Join(rows, "\n  "), strings.Join(tc.today, "\n  "), tc.truth)
+			if !slices.Equal(rows, tc.rows) {
+				t.Errorf("got:\n  %s\nwant:\n  %s\nin v0.6: %s", strings.Join(rows, "\n  "), strings.Join(tc.rows, "\n  "), tc.was)
 			}
 		})
+	}
+}
+
+// TestBug6IsRejected covers a port that is declared three_valued but whose success is not called
+// Done. In v0.6 check passed, and the ledger had neither failure of the port.
+func TestBug6IsRejected(t *testing.T) {
+	const reason = `ports key "Renamed.Apply" is three_valued, but Apply returns no enum of this module with the constants *Done, *Rejected, and *Unknown`
+	bin := buildGoscope(t)
+	for command, want := range map[string]string{
+		"check": "FAIL issues=1 files=1 (config-error=1)",
+		"view":  "ERROR (view is unreliable): .goscope.json: " + reason,
+	} {
+		out, err := exec.Command(bin, command, "-dir", bug6Fixture, "./...").Output()
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) {
+			t.Errorf("goscope %s must fail, got err=%v", command, err)
+		}
+		if !strings.Contains(string(out), want) || !strings.Contains(string(out), reason) {
+			t.Errorf("goscope %s lacks %q:\n%s", command, want, out)
+		}
 	}
 }

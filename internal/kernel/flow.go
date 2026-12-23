@@ -544,7 +544,9 @@ type Exit struct {
 	inputs   map[string]limit // what the callee's guards established; nil when nothing
 }
 
-func (e Exit) key() string {
+// Key identifies what a caller can tell about the exit, except for what the callee's guards
+// established about the inputs.
+func (e Exit) Key() string {
 	var b strings.Builder
 	for _, r := range e.Results {
 		b.WriteString(r.key() + ",")
@@ -598,6 +600,9 @@ type handoff struct {
 // handoffs evaluates the results of a return statement. A returned call contributes one handoff
 // for every way it may come back.
 func (fl *Flow) handoffs(results []ast.Expr, p *Path) []handoff {
+	if len(results) == 0 {
+		return []handoff{fl.bare(p)}
+	}
 	if len(results) == 1 {
 		if call, ok := unparen(results[0]).(*ast.CallExpr); ok {
 			typs := []types.Type{fl.typeOf(call)}
@@ -626,10 +631,26 @@ func (fl *Flow) handoffs(results []ast.Expr, p *Path) []handoff {
 	return []handoff{one}
 }
 
-// Returned judges a tracked path that ends by returning the given expressions: what it has done to
-// the state unless it fails, and whether it fails.
-func (fl *Flow) Returned(results []ast.Expr, p *Path) (States, Truth) {
-	var out States
+// bare is what a return without operands passes on: the named results.
+func (fl *Flow) bare(p *Path) handoff {
+	h := handoff{t: p.states}
+	if sig, ok := fl.f.Obj.Type().(*types.Signature); ok {
+		for i := range sig.Results().Len() {
+			v := sig.Results().At(i)
+			var val *Abs
+			if !fl.wild[v] {
+				val = p.states.vars[v]
+			}
+			h.vals, h.typs = append(h.vals, val), append(h.typs, v.Type())
+		}
+	}
+	return h
+}
+
+// Returned judges a tracked path that ends by returning the given expressions: where it leaves the
+// state unless it fails, and whether it fails.
+func (fl *Flow) Returned(results []ast.Expr, p *Path) (Landing, Truth) {
+	var out Landing
 	verdict := Undecided
 	if p.states == nil {
 		return out, verdict
@@ -637,7 +658,7 @@ func (fl *Flow) Returned(results []ast.Expr, p *Path) (States, Truth) {
 	for i, h := range fl.handoffs(results, p) {
 		failed := fl.failed(h)
 		if failed != Yes {
-			out.Merge(fl.m.written(h))
+			out.Merge(fl.m.landing(h))
 		}
 		if i == 0 {
 			verdict = failed
@@ -662,6 +683,29 @@ func (fl *Flow) failed(h handoff) Truth {
 		out = forEachPair(h.vals[i], from(srcNil, ""), h.t.equal).Not()
 	}
 	return out
+}
+
+// Landing is where a path leaves the tracked state: what the function hands back, or what it stored
+// when it hands back no state of its own. Via lists the other states it stored on the way there.
+//
+//goscope:partial
+type Landing struct {
+	States
+	Via States
+}
+
+// Merge adds the landing of another path.
+func (l *Landing) Merge(o Landing) {
+	l.States.Merge(o.States)
+	l.Via.Merge(o.Via)
+}
+
+func (m *Module) landing(h handoff) Landing {
+	back := m.leaving(h.t, h.vals, h.typs)
+	if len(back.Writes) == 0 && !back.Unknown {
+		return Landing{States: m.written(h)}
+	}
+	return Landing{States: back, Via: States{Writes: h.t.stored.Writes, Unknown: h.t.stored.Unknown}}
 }
 
 func (m *Module) written(h handoff) States {

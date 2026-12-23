@@ -2,6 +2,7 @@ package audit
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -287,10 +288,8 @@ type stepRow struct {
 	Committed []string `json:"committed"`
 	Unknown   []string `json:"unknown"`
 	Undo      string   `json:"undo"`
-}
-
-func (r stepRow) mentions(label string) bool {
-	return strings.Contains(strings.Join(r.Committed, ",")+" "+strings.Join(r.Unknown, ",")+" "+r.Undo, label)
+	Residue   []string `json:"residue"`
+	Lands     []string `json:"lands"`
 }
 
 func ledgers(t *testing.T, view string) map[string][]stepRow {
@@ -311,16 +310,20 @@ func ledgers(t *testing.T, view string) map[string][]stepRow {
 	return out
 }
 
-// forgetsAdvances reports a row after the forward loop, before any rollback, that still remembers
-// the journal writes of earlier iterations but no longer the refs that those iterations moved.
+const (
+	earlierAdvances = "Refs.Advance (prior iterations)"
+	refusedAdvance  = "pinset.advanceOne > Refs.Advance"
+)
+
+// forgetsAdvances reports a row for a failure behind the forward loop that still remembers the
+// journal writes of earlier iterations but no longer the refs that those iterations moved.
 func forgetsAdvances(r stepRow) bool {
-	return (r.Step == "pinset.verifyBatch" || r.Step == "pinset.publishManifest") &&
-		slices.Contains(r.Committed, "Log.Append (prior iterations)") &&
-		!slices.Contains(r.Committed, "Refs.Advance (prior iterations)")
+	return (strings.HasPrefix(r.Step, "pinset.verifyBatch > ") || strings.HasPrefix(r.Step, "pinset.publishManifest > ")) &&
+		slices.Contains(r.Committed, "Log.Append (prior iterations)") && !slices.Contains(r.Committed, earlierAdvances)
 }
 
-// TestCorrectRollback is the control for the seeds. The reference restores every moved pin, and
-// v0.6 says neither that nor how an undo can fail where the loop is.
+// TestCorrectRollback is the control for the seeds. The reference restores every moved pin, and the
+// ledger has to say so, and how each undo can fail.
 func TestCorrectRollback(t *testing.T) {
 	run := goscope(t)
 	dir := copyPinset(t)
@@ -332,42 +335,45 @@ func TestCorrectRollback(t *testing.T) {
 		t.Fatalf("the reference is wrong:\n%s", strings.Join(got, "\n"))
 	}
 
-	// Truth: after revertBatch nothing that advanceOne moved is left. v0.6 has rows for errors that
-	// revertBatch cannot return there, and they list every advance as uncompensated.
-	if !slices.ContainsFunc(rows["promoteBatch"], func(r stepRow) bool {
-		return r.Step == "pinset.revertBatch" && strings.Contains(r.Undo, "NONE(") && r.mentions("Refs.Advance (prior iterations)")
-	}) {
-		t.Error("changed: no false NONE(Refs.Advance) row after the rollback")
-	}
-	// Truth: Refs.Restore runs, and can be refused or time out. Neither looping function says so.
-	for _, fn := range []string{"promoteBatch", "revertBatch"} {
-		for _, r := range rows[fn] {
-			if r.mentions("Refs.Restore") {
-				t.Errorf("changed: %s now reports Refs.Restore: %+v", fn, r)
-			}
+	has := func(fn, step string, ok func(stepRow) bool) {
+		t.Helper()
+		if !slices.ContainsFunc(rows[fn], func(r stepRow) bool { return r.Step == step && ok(r) }) {
+			t.Errorf("%s has no such row for %s: %+v", fn, step, rows[fn])
 		}
 	}
-	// Only the leaf that calls the port does.
-	if !slices.ContainsFunc(rows["restoreOne"], func(r stepRow) bool { return slices.Contains(r.Unknown, "Refs.Restore") }) {
-		t.Error("changed: restoreOne no longer reports an unknown Refs.Restore")
+	// A refused advance ends in RolledBack with every earlier one restored.
+	has("promoteBatch", refusedAdvance, func(r stepRow) bool {
+		return slices.Contains(r.Committed, earlierAdvances) && !slices.Contains(r.Residue, earlierAdvances) &&
+			strings.HasPrefix(r.Undo, "Refs.Restore;") && slices.Equal(r.Lands, []string{"StateRolledBack"})
+	})
+	// The restore can be refused or time out, and then the refs stay moved.
+	for state, unknown := range map[string][]string{"StateQuarantined": {}, "StateInDoubt": {"Refs.Restore"}} {
+		has("promoteBatch", refusedAdvance+" then pinset.revertBatch > Refs.Restore", func(r stepRow) bool {
+			return slices.Contains(r.Residue, earlierAdvances) && slices.Equal(r.Unknown, unknown) && slices.Equal(r.Lands, []string{state})
+		})
+		has("revertBatch", "pinset.restoreOne > Refs.Restore", func(r stepRow) bool {
+			return slices.Equal(r.Unknown, unknown) && slices.Equal(r.Lands, []string{state})
+		})
 	}
-	if slices.ContainsFunc(rows["promoteBatch"], forgetsAdvances) {
-		t.Error("the reference must not look over-cancelled")
+	for fn := range rows {
+		if slices.ContainsFunc(rows[fn], forgetsAdvances) {
+			t.Errorf("%s forgets the refs that earlier iterations moved", fn)
+		}
 	}
 }
 
-// TestSeededDefects plants one defect at a time and asserts what goscope v0.6 says about it. None
-// is caught by check. shows lists what a reader finds in the first 20 lines of view-diff; absent
-// lists what would have warned them and is nowhere in it. A failure means that goscope or the
-// example changed: if a gap closed, assert the better output.
+// TestSeededDefects plants one defect at a time and asserts what goscope says about it. None is
+// caught by check. risks is the whole risk summary, which follows the first line of view-diff; diff
+// lists what else the report has to show. Goscope v0.6 had no summary, and said nothing to warn the
+// reader of seeds 2, 4 and 5.
 //
-//	seed                              view-diff warns a reader?
-//	2 revert only the failed step     no: the code change shows, and new rows hide the leftovers
-//	3 restore dropped                 yes: a lost effect
-//	4 conditional restore in callee   no: one new guard, same ledger, matrix and effects
-//	5 unknown treated as done         no: same flags, same matrix
-//	6 unknown quarantined, nil error  yes: the matrix gains a state
-//	7 rename and comment only         nothing to warn about: EMPTY
+//	seed                              the first risk
+//	2 revert only the failed step     compensation lost
+//	3 restore dropped                 compensation lost
+//	4 conditional restore in callee   compensation made conditional
+//	5 unknown treated as done         unknown outcome ignored
+//	6 unknown quarantined, nil error  unknown outcome lands elsewhere
+//	7 rename and comment only         none: the diff is EMPTY
 func TestSeededDefects(t *testing.T) {
 	run := goscope(t)
 	const (
@@ -375,11 +381,10 @@ func TestSeededDefects(t *testing.T) {
 		inDoubt     = "return policy.Land(s, domain.StateInDoubt, domain.CauseUncertain), nil"
 	)
 	for _, tc := range []struct {
-		name          string
-		patches       []patch
-		behaviour     []string
-		shows, absent []string
-		rows          func(*testing.T, map[string][]stepRow)
+		name        string
+		patches     []patch
+		behaviour   []string
+		risks, diff []string
 	}{
 		{
 			name: "2 revert only the failed step",
@@ -391,40 +396,37 @@ func TestSeededDefects(t *testing.T) {
 				"\t\t}\n\t}\n"}},
 			// Claims to be rolled back with two mirrors still on the new release.
 			behaviour: []string{"PROBE refused: rolled-back moved=[ab] later=0", unansweredOK},
-			shows:     []string{"CHANGED units=1", "pinset.restoreOne"},
-			absent:    []string{"inferred effect", "== state matrix"},
-			rows: func(t *testing.T, rows map[string][]stepRow) {
-				// Bug 2a on real code: the undo in the forward loop clears the earlier advances.
-				if !slices.ContainsFunc(rows["promoteBatch"], forgetsAdvances) {
-					t.Error("changed: no row forgets the earlier advances")
-				}
+			risks: []string{
+				"! compensation lost: Refs.Advance (prior iterations) in internal/pinset.promoteBatch [3.R] when pinset.advanceOne > Refs.Advance is REJECTED; also in 1 other func(s)",
+				"! unknown outcome lands elsewhere: Refs.Advance then Refs.Restore: StateInDoubt -> StateRolledBack in internal/pinset.promoteBatch [3.R+U] when pinset.advanceOne > Refs.Advance is REJECTED and pinset.restoreOne > Refs.Restore is UNKNOWN; also in 1 other func(s)",
 			},
+			// Bug 2a on real code: the refs that are left behind are named next to the undo that ran.
+			diff: []string{"| Refs.Restore; NONE(Log.Save,Log.Append (prior iterations),Refs.Advance (prior iterations),Log.Append)"},
 		},
 		{
 			name:      "3 restore dropped",
 			patches:   []patch{{revertGo, restoreCall, "out := domain.OutcomeDone"}},
 			behaviour: []string{"PROBE refused: rolled-back moved=[ab] later=0", unansweredOK},
-			shows:     []string{"- inferred effect Refs.Restore"},
-			absent:    nil,
-			rows:      nil,
+			risks: []string{
+				"! compensation lost: Refs.Advance (prior iterations) in internal/pinset.promoteBatch [3.R] when pinset.advanceOne > Refs.Advance is REJECTED (+1 more); also in 1 other func(s)",
+				"! compensation lost: Refs.Restore is no longer called in internal/pinset.restoreOne; also in 3 other func(s)",
+			},
+			diff: []string{"- inferred effect Refs.Restore"},
 		},
 		{
 			name: "4 conditional restore in callee",
 			patches: []patch{{revertGo, restoreCall,
 				"out := domain.OutcomeDone\n\tif i > 0 {\n\t\tout = refs.Restore(s.Pins[i])\n\t}"}},
 			behaviour: []string{"PROBE refused: rolled-back moved=[a] later=0", unansweredOK},
-			shows:     []string{"+ guard when i > 0:"},
-			absent:    []string{"inferred effect", "== state matrix", "ledger "},
-			rows:      nil,
+			risks:     []string{"! compensation made conditional: Refs.Restore runs on some paths only in internal/pinset.restoreOne"},
+			diff:      []string{"+ conditional undo Refs.Restore", "+ guard when i > 0:"},
 		},
 		{
 			name:      "5 unknown treated as done",
 			patches:   []patch{{promoteGo, inDoubt, "return s, nil"}},
 			behaviour: []string{refusedOK, "PROBE unanswered: rolled-back moved=[] later=1"},
-			shows:     []string{"exit return s, nil"},
-			// The one changed row keeps its committed, unknown, undo and flags.
-			absent: []string{"inferred effect", "== state matrix", "UNDO-WHILE-UNKNOWN"},
-			rows:   nil,
+			risks:     []string{"! unknown outcome ignored: Refs.Advance in internal/pinset.advanceOne [2.U] when Refs.Advance is UNKNOWN; also in 2 other func(s)"},
+			diff:      []string{"exit return s, nil", "return s, nil => StateApplying | Log.Append | Refs.Advance | NONE(Log.Append) !SWALLOWED !UNKNOWN-IGNORED"},
 		},
 		{
 			name: "6 unknown quarantined with nil error",
@@ -433,9 +435,8 @@ func TestSeededDefects(t *testing.T) {
 				{promoteGo, "Applying -> Applying, Reverting, InDoubt\n", "Applying -> Applying, Reverting, InDoubt, Quarantined\n"},
 			},
 			behaviour: []string{refusedOK, "PROBE unanswered: quarantined moved=[a] later=0"},
-			shows:     []string{"== state matrix", "StateInDoubt|StateQuarantined|same"},
-			absent:    nil,
-			rows:      nil,
+			risks:     []string{"! unknown outcome lands elsewhere: Refs.Advance: StateInDoubt -> StateQuarantined in internal/pinset.advanceOne [2.U] when Refs.Advance is UNKNOWN; also in 2 other func(s)"},
+			diff:      []string{"== state matrix", "StateInDoubt|StateQuarantined|same"},
 		},
 		{
 			name: "7 rename and comment only",
@@ -444,9 +445,8 @@ func TestSeededDefects(t *testing.T) {
 				{promoteGo, "cur = moved", "cur = stepped"},
 			},
 			behaviour: []string{refusedOK, unansweredOK},
-			shows:     []string{": EMPTY"},
-			absent:    []string{"CHANGED"},
-			rows:      nil,
+			risks:     nil,
+			diff:      []string{": EMPTY"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -459,19 +459,20 @@ func TestSeededDefects(t *testing.T) {
 			}
 			diff := run("view-diff", "-dir", dir, "-baseline", baseline, "-budget", "40000", "./...")
 			lines := strings.Split(diff, "\n")
-			first := strings.Join(lines[:min(20, len(lines))], "\n")
-			for _, want := range tc.shows {
-				if !strings.Contains(first, want) {
-					t.Errorf("the first 20 lines lack %q:\n%s", want, first)
+			first := lines[:min(20, len(lines))]
+			var risks []string
+			for _, line := range first {
+				if strings.HasPrefix(line, "! ") {
+					risks = append(risks, line)
 				}
 			}
-			for _, gap := range tc.absent {
-				if strings.Contains(diff, gap) {
-					t.Errorf("changed: view-diff now has %q:\n%s", gap, diff)
-				}
+			if !slices.Equal(risks, tc.risks) || len(tc.risks) > 0 && first[1] != fmt.Sprintf("RISK %d:", len(tc.risks)) || len(tc.risks) == 0 && !strings.Contains(first[0], ": EMPTY") {
+				t.Errorf("the first 20 lines do not say what is at risk:\n%s", strings.Join(first, "\n"))
 			}
-			if tc.rows != nil {
-				tc.rows(t, ledgers(t, run("view", "-dir", dir, "-json", "./...")))
+			for _, want := range tc.diff {
+				if !strings.Contains(diff, want) {
+					t.Errorf("view-diff lacks %q:\n%s", want, diff)
+				}
 			}
 			if got := behaviour(t, dir); !slices.Equal(got, tc.behaviour) {
 				t.Errorf("the seed behaves differently than described:\n got %q\nwant %q", got, tc.behaviour)

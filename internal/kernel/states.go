@@ -321,7 +321,11 @@ func (t *tracked) context() string {
 		keys = append(keys, k+"="+l.is+"!"+strings.Join(not, ","))
 	}
 	sort.Strings(keys)
-	return t.sub.Enum.Key + "@" + t.pin + "[" + strings.Join(keys, ";") + "]"
+	enum := ""
+	if t.sub.Enum != nil {
+		enum = t.sub.Enum.Key
+	}
+	return enum + "@" + t.pin + "[" + strings.Join(keys, ";") + "]"
 }
 
 func (t *tracked) exact(a *alt) (string, bool) {
@@ -564,6 +568,9 @@ func crossed(t types.Type, index []int) []*types.Var {
 // that carrier's state counts; otherwise every state of the enum does.
 func (m *Module) leaving(t *tracked, vals []*Abs, typs []types.Type) States {
 	var out States
+	if t.sub.Enum == nil {
+		return out // no particular state is asked about
+	}
 	carried, mixed := false, false
 	at := func(v *Abs, path []*types.Var, explicit bool) States {
 		var one States

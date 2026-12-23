@@ -238,7 +238,7 @@ func handleRequest(req rpcRequest, defaultDir string, cache *workspaceCache) rpc
 				},
 				"serverInfo": map[string]any{
 					"name":    "goscope",
-					"version": "0.6.0",
+					"version": "0.7.0",
 				},
 				"instructions": "Use goscope_* tools instead of reading whole Go files or raw grep dumps. Every tool returns type-checked, budget-capped, compressed summaries. goscope_rename defaults to dry_run=true; pass dry_run=false only after confirming the resolved symbol.",
 			},

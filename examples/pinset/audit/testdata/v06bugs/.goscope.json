@@ -8,7 +8,6 @@
     "Store.RenameBack": {"kind": "undo", "compensates": "Store.Rename"},
     "Store.Commit": {"kind": "write", "outcome": "error"},
     "Refs.Advance": {"kind": "external", "outcome": "three_valued"},
-    "Refs.Restore": {"kind": "undo", "compensates": "Refs.Advance", "outcome": "three_valued"},
-    "Renamed.Apply": {"kind": "external", "outcome": "three_valued"}
+    "Refs.Restore": {"kind": "undo", "compensates": "Refs.Advance", "outcome": "three_valued"}
   }
 }

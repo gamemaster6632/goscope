@@ -3,7 +3,6 @@ package view
 import (
 	"go/ast"
 	"go/types"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -56,7 +55,6 @@ func buildMatrices(a *analyzer, ctxs []*funcCtx) []StateMatrix {
 		}
 		return d
 	}
-	named := regexp.MustCompile(stateNamePattern)
 
 	for _, x := range ctxs {
 		resolved, _ := a.m.Transitions(x.f)
@@ -75,8 +73,7 @@ func buildMatrices(a *analyzer, ctxs []*funcCtx) []StateMatrix {
 	}
 	for _, x := range ctxs {
 		for _, enum := range x.flow.ComparedEnums() {
-			isState := named.MatchString(enum.Named.Obj().Name()) && x.m.OutcomeOf(enum.Named) == nil
-			if isState || uses[enum.Key] != nil {
+			if a.isState(enum) {
 				use(enum, x)
 			}
 		}
@@ -87,6 +84,9 @@ func buildMatrices(a *analyzer, ctxs []*funcCtx) []StateMatrix {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	for _, k := range keys {
+		addRouters(uses[k], ctxs, use)
+	}
 
 	var out []StateMatrix
 	for _, key := range keys {
@@ -129,9 +129,34 @@ func buildMatrices(a *analyzer, ctxs []*funcCtx) []StateMatrix {
 	return out
 }
 
+// addRouters adds the functions that branch on a sealed event and leave the state to functions that
+// have a column already: they show which event may arrive in which state. Routers can be nested.
+func addRouters(u *stateUse, ctxs []*funcCtx, use func(*kernel.Enum, *funcCtx) *dispatch) {
+	for grown := true; grown; {
+		grown = false
+		for _, x := range ctxs {
+			if u.funcs[x.f.ID()] != nil || x.flow.Subject(u.enum).Root == nil {
+				continue
+			}
+			if _, variants := eventSubject(x); len(variants) == 0 {
+				continue
+			}
+			for _, site := range x.order {
+				callee := x.m.Func(site.cls.Key)
+				if site.cls.Kind == kernel.CallLogic && callee != nil && u.funcs[callee.ID()] != nil {
+					use(u.enum, x)
+					grown = true
+					break
+				}
+			}
+		}
+	}
+}
+
 // cell says what the function does when it is entered in one state, as derived from the states its
 // paths hand on, whoever computes them. A transition directive only adds what the code leaves open;
-// it never replaces what the code does.
+// it never replaces what the code does. The states that are only stored on the way to the one the
+// function hands back follow as "via".
 func (a *analyzer) cell(enum *kernel.Enum, state *types.Const, d *dispatch, variant *types.TypeName) string {
 	val := state.Val().ExactString()
 	v := a.newMachine(d.x)
@@ -139,28 +164,40 @@ func (a *analyzer) cell(enum *kernel.Enum, state *types.Const, d *dispatch, vari
 	v.run()
 
 	handled, fell, byDefault, accepted := d.from[val], false, false, false
-	var moves kernel.States
+	var moves, via kernel.States
 	for _, p := range v.paths {
 		handled = handled || p.path.Examined()
 		fell = fell || p.fellThrough
 		byDefault = byDefault || p.byDefault
 		if p.errClass == "error" {
-			moves.Merge(p.path.Stored()) // a rejection does not undo what was stored before it
+			via.Merge(p.path.Stored()) // a rejection does not undo what was stored before it
 			continue
 		}
 		accepted = true
-		moves.Merge(p.written)
+		moves.Merge(p.landing.States)
+		via.Merge(p.landing.Via)
+	}
+	if !accepted {
+		moves, via = via, kernel.States{}
 	}
 
-	var next []string
-	for _, c := range enum.Members {
-		if slices.Contains(moves.Writes, c.Val().ExactString()) {
-			next = append(next, c.Name())
+	named := func(s kernel.States) []string {
+		var out []string
+		for _, c := range enum.Members {
+			if slices.Contains(s.Writes, c.Val().ExactString()) {
+				out = append(out, c.Name())
+			}
 		}
+		if len(out) < len(s.Writes) || s.Unknown || s.External {
+			out = append(out, cellUnknown)
+		}
+		return out
 	}
-	if len(next) < len(moves.Writes) || moves.Unknown || moves.External || v.truncated {
+	next := named(moves)
+	if v.truncated && !slices.Contains(next, cellUnknown) {
 		next = append(next, cellUnknown)
 	}
+	passed := slices.DeleteFunc(named(via), func(name string) bool { return slices.Contains(next, name) })
 	if moves.Unchanged {
 		next = append(next, cellSame)
 	}
@@ -176,6 +213,9 @@ func (a *analyzer) cell(enum *kernel.Enum, state *types.Const, d *dispatch, vari
 		out = cellSame
 	case declared != "" && len(moves.Writes) == 0:
 		out += " (declared " + declared + ")"
+	}
+	if len(passed) > 0 {
+		out += " (via " + strings.Join(passed, "|") + ")"
 	}
 	switch {
 	case (fell || !handled) && out == cellSame:

@@ -467,6 +467,56 @@ func TestMalformedConfigEntries(t *testing.T) {
 	}
 }
 
+func TestThreeValuedPortsMustReportThreeOutcomes(t *testing.T) {
+	const names = "OutcomeDone, OutcomeRejected, OutcomeUnknown"
+	module := func(outcome, result, constants string) string {
+		return writeFixture(t, map[string]string{
+			"go.mod":        goMod,
+			".goscope.json": `{"logic_packages": ["logic"], "ports": {"S.Send": {"kind": "external"` + outcome + `}}}`,
+			"logic/a.go": "package logic\n\ntype Outcome int\n\nconst (\n\t" + strings.Replace(constants, ", ", " Outcome = iota\n\t", 1) + "\n)\n\n" +
+				"type Reply struct {\n\tText string\n\tHow  Outcome\n}\n\ntype S interface{ Send(n int) " + result + " }\n",
+		})
+	}
+	const declared = `, "outcome": "three_valued"`
+	for _, tc := range []struct{ name, outcome, result, constants, want string }{
+		{"the enum", declared, "Outcome", names, ""},
+		{"the enum and an error", declared, "(Outcome, error)", names, ""},
+		{"a struct with the enum", declared, "Reply", names, ""},
+		{"success has another name", declared, "Outcome", "OutcomeCommitted, OutcomeRejected, OutcomeUnknown", "Send returns no enum of this module with the constants *Done, *Rejected, and *Unknown"},
+		{"one outcome is missing", declared, "Outcome", "OutcomeDone, OutcomeRejected", "Send returns no enum"},
+		{"there is a fourth", declared, "Outcome", names + ", OutcomeDeferred", "logic.Outcome has constants besides *Done, *Rejected, and *Unknown"},
+		{"only an error", declared, "error", names, "Send returns no enum"},
+		{"not declared so", "", "Outcome", "OutcomeCommitted, OutcomeRejected, OutcomeUnknown", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := module(tc.outcome, tc.result, strings.ReplaceAll(tc.constants, ", OutcomeUnknown", "\n\tOutcomeUnknown"))
+			got := ""
+			for _, f := range guard.Run(load(t, dir, "./..."), guard.Options{MaxBytes: 20000}).Findings {
+				got += string(f.Rule) + " " + f.Message + "\n"
+			}
+			if tc.want == "" && got != "" || !strings.Contains(got, tc.want) || tc.want != "" && !strings.HasPrefix(got, `config-error ports key "S.Send" is three_valued, but `) {
+				t.Errorf("want a config-error containing %q, got:\n%s", tc.want, got)
+			}
+		})
+	}
+}
+
+// Constants in test files, or in packages that only use a type, do not make it an enum.
+func TestOnlyTheDeclaringPackageMakesAnEnum(t *testing.T) {
+	dir := writeFixture(t, map[string]string{
+		"go.mod":             goMod,
+		".goscope.json":      `{"logic_packages": ["logic"], "pure_packages": ["domain"]}`,
+		"domain/d.go":        "package domain\n\ntype OID string\n\ntype Mode int\n\nconst (\n\tSlow Mode = iota\n\tFast\n)\n",
+		"domain/d_test.go":   "package domain\n\nconst ownOID = OID(\"own\")\n\nconst Turbo Mode = 2\n",
+		"logic/a.go":         "package logic\n\nimport \"example.com/k/domain\"\n\nconst zero = domain.OID(\"0\")\n\nfunc Same(a domain.OID, m domain.Mode) bool {\n\tswitch a {\n\tcase zero:\n\t\treturn false\n\tdefault:\n\t}\n\tswitch m {\n\tcase domain.Slow, domain.Fast:\n\t}\n\treturn true\n}\n",
+		"logic/a_test.go":    "package logic\n\nimport \"example.com/k/domain\"\n\nconst oldOID = domain.OID(\"old\")\n",
+		"logic/more_test.go": "package logic_test\n\nimport \"example.com/k/domain\"\n\nconst newOID = domain.OID(\"new\")\n",
+	})
+	if got := guard.Run(load(t, dir, "./..."), guard.Options{MaxBytes: 20000}).Findings; len(got) != 0 {
+		t.Errorf("a type is taken for an enum: %+v", got)
+	}
+}
+
 func TestSplitPortKey(t *testing.T) {
 	pkg, iface, method, ok := config.SplitPortKey("internal/orders.Stock.Reserve")
 	if !ok || pkg != "internal/orders" || iface != "Stock" || method != "Reserve" {

@@ -1,5 +1,6 @@
 // Package txn holds one minimal function per goscope v0.6 bug listed in DOGFOOD_FEEDBACK.md. All of
-// it passes `goscope check`. audit/v06_bugs_test.go asserts what the ledger says about it today.
+// it passes `goscope check`. audit/v06_bugs_test.go asserts what the ledger says about it. Bug 6 has
+// a module of its own, testdata/v06bug6, because check rejects it now.
 package txn
 
 import "errors"
@@ -10,15 +11,6 @@ const (
 	OutcomeDone Outcome = iota
 	OutcomeRejected
 	OutcomeUnknown
-)
-
-// Result is a three-valued outcome whose success is not called Done.
-type Result int
-
-const (
-	ResultCommitted Result = iota
-	ResultRejected
-	ResultUnknown
 )
 
 type State int
@@ -42,8 +34,6 @@ type Refs interface {
 	Advance(i int) Outcome
 	Restore(i int) Outcome
 }
-
-type Renamed interface{ Apply(i int) Result }
 
 var (
 	ErrRejected = errors.New("rejected")
@@ -201,19 +191,6 @@ func Bug5TwoUndos(st Store) error {
 		return errors.Join(err, first, second)
 	}
 	return nil
-}
-
-// Bug6RenamedSuccess has two failure outcomes. goscope does not recognize Result.
-func Bug6RenamedSuccess(r Renamed) error {
-	out := r.Apply(0)
-	switch out {
-	case ResultCommitted:
-		return nil
-	case ResultRejected:
-		return ErrRejected
-	case ResultUnknown:
-	}
-	return ErrInDoubt
 }
 
 // Bug7UndoOutcome compensates with an operation that can be rejected or end unknown.

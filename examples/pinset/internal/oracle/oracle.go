@@ -502,6 +502,8 @@ type FailureRow struct {
 	Committed []string `json:"committed"`
 	Unknown   []string `json:"unknown"`
 	Undo      string   `json:"undo"`
+	Residue   []string `json:"residue"`
+	Lands     []string `json:"lands"`
 	Flags     []string `json:"flags"`
 }
 
@@ -526,7 +528,8 @@ func ParseViewJSON(data []byte) (ViewIR, error) {
 type RunResult struct {
 	Name      string
 	EntryFunc string
-	FaultSeq  int
+	Event     string
+	Start     domain.PinState
 	FaultCall Call
 	Fault     Fault
 	Landing   domain.Session
@@ -545,136 +548,254 @@ type Discrepancy struct {
 	Detail      string
 }
 
+// Kinds of discrepancy.
+const (
+	KindMissingDispatchMatrix = "MissingDispatchMatrix" // Dispatch has no column for an event
+	KindMissingMove           = "MissingMove"           // the matrix does not show where a run landed
+	KindMissingFunc           = "MissingFunc"           // the view leaves out the entry function
+	KindMissingFailureRow     = "MissingFailureRow"     // no row says that the operation can fail like this
+	KindMissingLanding        = "MissingLanding"        // none of those rows ends in the state of the run
+	KindHiddenResidue         = "HiddenResidue"         // each of the rest leaves out something the run left behind
+	KindInventedResidue       = "InventedResidue"       // each of the rest adds something that it did not
+	KindFalseSwallowed        = "FalseSwallowed"        // a row that lands in a state of trouble is flagged
+)
+
+// undoOf names the operation that each undo takes back, and target the thing both are about.
+func undoOf(port string) string {
+	switch port {
+	case "Refs.Restore":
+		return "Refs.Advance"
+	case "Files.RenameBack":
+		return "Files.Rename"
+	case "Files.Discard":
+		return "Files.Stage"
+	}
+	return ""
+}
+
+func target(c Call) string {
+	pin, _, _ := strings.Cut(c.Args, ":")
+	return strings.ReplaceAll(pin, "<-", "->")
+}
+
+// changes reports whether a port changes the world going forward.
+func changes(port string) bool {
+	switch port {
+	case "Refs.Advance", "Files.Rename", "Files.Stage", "Log.Append", "Log.Save":
+		return true
+	}
+	return false
+}
+
+func done(c Call) bool { return c.Err == nil && c.Outcome == domain.OutcomeDone }
+
+// Left lists the operations that had succeeded before the fault and still stand at the end. An
+// undo cancels only the operation on the same ref or file.
+func (r RunResult) Left() []string {
+	var out []string
+	for _, c := range r.Trace {
+		if c.Seq >= r.FaultCall.Seq || !changes(c.Port) || !done(c) || slices.Contains(out, c.Port) {
+			continue
+		}
+		if !slices.ContainsFunc(r.Trace, func(u Call) bool {
+			return u.Seq > c.Seq && undoOf(u.Port) == c.Port && target(u) == target(c) && done(u)
+		}) {
+			out = append(out, c.Port)
+		}
+	}
+	return out
+}
+
+// fate is how the ledger abbreviates the injected fault.
+func (r RunResult) fate() string {
+	switch {
+	case r.FaultCall.Port != "Refs.Advance" && r.FaultCall.Port != "Refs.Restore":
+		return "E"
+	case r.Fault.Outcome == domain.OutcomeUnknown:
+		return "U"
+	}
+	return "R"
+}
+
+// StateConst is the name of the constant, as goscope prints it.
+func StateConst(s domain.PinState) string {
+	switch s {
+	case domain.StateIdle:
+		return "StateIdle"
+	case domain.StatePlanned:
+		return "StatePlanned"
+	case domain.StateApplying:
+		return "StateApplying"
+	case domain.StateVerifying:
+		return "StateVerifying"
+	case domain.StateCommitted:
+		return "StateCommitted"
+	case domain.StateReverting:
+		return "StateReverting"
+	case domain.StateRolledBack:
+		return "StateRolledBack"
+	case domain.StateInDoubt:
+		return "StateInDoubt"
+	case domain.StateQuarantined:
+		return "StateQuarantined"
+	}
+	return "?"
+}
+
+// about reports whether the row is for this failure and no other: "2.R~1 | f > Refs.Advance".
+func (row FailureRow) about(port, fate string) bool {
+	id, _, _ := strings.Cut(row.ID, "~")
+	_, code, _ := strings.Cut(id, ".")
+	return code == fate && (row.Step == port || strings.HasSuffix(row.Step, " > "+port))
+}
+
+const priorIterations = " (prior iterations)"
+
+// covers reports whether the row lists everything that the run left behind, every undo it ran, and
+// every outcome that it does not know.
+func (row FailureRow) covers(r RunResult) bool {
+	var residue []string
+	for _, label := range row.Residue {
+		residue = append(residue, strings.TrimSuffix(label, priorIterations))
+	}
+	for _, label := range r.Left() {
+		if !slices.Contains(residue, label) {
+			return false
+		}
+	}
+	ran, _, _ := strings.Cut(row.Undo, "NONE(")
+	for _, c := range r.Trace {
+		if c.Seq > r.FaultCall.Seq && undoOf(c.Port) != "" && !strings.Contains(ran, c.Port) {
+			return false
+		}
+		if c.Outcome == domain.OutcomeUnknown && !slices.Contains(row.Unknown, c.Port) {
+			return false
+		}
+	}
+	return true
+}
+
+// invents reports whether the row lists something that the run did not leave behind. A row speaks
+// for any number of earlier iterations, so theirs do not count.
+func (row FailureRow) invents(r RunResult) bool {
+	left := r.Left()
+	return slices.ContainsFunc(row.Residue, func(label string) bool {
+		return !strings.HasSuffix(label, priorIterations) && !slices.Contains(left, label)
+	})
+}
+
+// compareRun looks for one row that tells the truth about the run.
+func compareRun(r RunResult, f FuncView) (kind, claim string) {
+	port, fate, landing := r.FaultCall.Port, r.fate(), StateConst(r.Landing.State)
+	pick := func(from []FailureRow, keep func(FailureRow) bool) []FailureRow {
+		var out []FailureRow
+		for _, row := range from {
+			if keep(row) {
+				out = append(out, row)
+			}
+		}
+		return out
+	}
+	show := func(rows []FailureRow) string {
+		var out []string
+		for _, row := range rows {
+			out = append(out, fmt.Sprintf("%s lands=%v residue=%v unknown=%v undo=%q", row.ID, row.Lands, row.Residue, row.Unknown, row.Undo))
+		}
+		return strings.Join(out, "\n              ")
+	}
+
+	about := pick(f.Failures, func(row FailureRow) bool { return row.about(port, fate) })
+	if len(about) == 0 {
+		return KindMissingFailureRow, fmt.Sprintf("0 of %d rows are about %s.%s", len(f.Failures), port, fate)
+	}
+	landed := pick(about, func(row FailureRow) bool {
+		if r.Err != nil {
+			return len(row.Lands) == 0
+		}
+		return slices.Contains(row.Lands, landing)
+	})
+	if len(landed) == 0 {
+		return KindMissingLanding, show(about)
+	}
+	covering := pick(landed, func(row FailureRow) bool { return row.covers(r) })
+	if len(covering) == 0 {
+		return KindHiddenResidue, show(landed)
+	}
+	if len(pick(covering, func(row FailureRow) bool { return !row.invents(r) })) == 0 {
+		return KindInventedResidue, show(covering)
+	}
+	return "", ""
+}
+
 // CompareWithLedger diffs real fault-injected executions against the static `goscope view` IR.
 func CompareWithLedger(runs []RunResult, ir ViewIR) []Discrepancy {
 	funcs := make(map[string]FuncView, len(ir.Funcs))
 	for _, f := range ir.Funcs {
 		funcs[f.Name] = f
 	}
+	cells := make(map[string]string)
+	for _, m := range ir.Matrices {
+		for i, state := range m.States {
+			for j, event := range m.Events {
+				cells[state+" x "+event[strings.LastIndex(event, ".")+1:]] = m.Cells[i][j]
+			}
+		}
+	}
 
 	var out []Discrepancy
-
-	// 1. Verify whether Dispatch appears in any StateMatrix.
-	dispatchInMatrix := false
-	for _, m := range ir.Matrices {
-		for _, ev := range m.Events {
-			if strings.Contains(ev, "Dispatch") {
-				dispatchInMatrix = true
-				break
-			}
-		}
-	}
-	if !dispatchInMatrix {
-		out = append(out, Discrepancy{
-			Kind:        "MissingDispatchMatrix",
-			Func:        "Dispatch",
-			Scenario:    "state-matrix",
-			RealResidue: "handles 5 sealed events across 9 states",
-			LedgerClaim: "omitted from state_matrices",
-			Detail:      "Dispatch switches on sealed Event without a transition directive and disappears from STATE_MATRIX",
-		})
-	}
-
-	// 2. Check each faulted run against its entry function's ledger rows.
-	seenKey := make(map[string]bool)
-	addOnce := func(key string, d Discrepancy) {
-		if seenKey[key] {
-			return
-		}
-		seenKey[key] = true
-		out = append(out, d)
-	}
-
+	seen := make(map[string]bool)
 	for _, r := range runs {
-		fv, ok := funcs[r.EntryFunc]
-		if !ok {
-			addOnce("missing-fn:"+r.EntryFunc, Discrepancy{
-				Kind:        "MissingFunc",
-				Func:        r.EntryFunc,
-				Scenario:    r.Name,
-				RealResidue: r.Residue.Summary(),
-				LedgerClaim: "function not found in view IR",
-				Detail:      "entry function missing from goscope view JSON",
+		add := func(kind, claim string) {
+			key := strings.Join([]string{kind, r.EntryFunc, r.Event, r.FaultCall.Port, r.fate(), StateConst(r.Landing.State)}, "|")
+			if seen[key] {
+				return
+			}
+			seen[key] = true
+			out = append(out, Discrepancy{
+				Kind: kind, Func: r.EntryFunc, Scenario: r.Name, RealResidue: r.Residue.Summary(), LedgerClaim: claim,
+				Detail: fmt.Sprintf("the fault at %s left %v and landed in %s, err=%v", r.FaultCall, r.Left(), StateConst(r.Landing.State), r.Err),
 			})
+		}
+
+		cell, ok := cells[StateConst(r.Start)+" x Dispatch("+r.Event+")"]
+		next, _, _ := strings.Cut(cell, " (via ") // the rest is only stored on the way
+		moves := strings.Split(next, "|")
+		stays := r.Landing.State == r.Start && slices.Contains(moves, "same")
+		switch {
+		case !ok:
+			add(KindMissingDispatchMatrix, "no such column in state_matrices")
+		case r.Err == nil && !stays && !slices.Contains(moves, StateConst(r.Landing.State)):
+			add(KindMissingMove, cell)
+		}
+
+		f, ok := funcs[r.EntryFunc]
+		if !ok {
+			add(KindMissingFunc, "function not found in view IR")
 			continue
 		}
-
-		port := r.FaultCall.Port
-		hasStepRow := false
-		for _, row := range fv.Failures {
-			if strings.Contains(row.Step, port) || slices.Contains(row.Unknown, port) {
-				hasStepRow = true
-				break
-			}
-		}
-		if !hasStepRow && (r.Residue.HasReversibleResidue() || len(r.Residue.Unknowns) > 0 || port == "Log.Save" || port == "Files.Rename" || port == "Refs.Advance") {
-			addOnce("missing-row:"+r.EntryFunc+":"+port, Discrepancy{
-				Kind:        "MissingFailureRow",
-				Func:        r.EntryFunc,
-				Scenario:    r.Name,
-				RealResidue: r.Residue.Summary(),
-				LedgerClaim: fmt.Sprintf("0 rows mention %s (total rows=%d)", port, len(fv.Failures)),
-				Detail:      fmt.Sprintf("real fault at %s produced landing=%d cause=%d with residue [%s], but %s ledger has no row for %s", r.FaultCall, r.Landing.State, r.Landing.Cause, r.Residue.Summary(), r.EntryFunc, port),
-			})
-		}
-
-		// Check if any row in the function claims reversible residue is fully undone when real residue survives.
-		if len(r.Residue.Refs) > 0 {
-			for _, row := range fv.Failures {
-				if strings.Contains(row.Step, port) && containsLabel(row.Committed, "Refs.Advance") && !strings.Contains(row.Undo, "NONE(Refs.Advance") && strings.Contains(row.Undo, "Refs.Restore") {
-					addOnce("hidden-ref:"+r.EntryFunc+":"+row.ID, Discrepancy{
-						Kind:        "HiddenResidue",
-						Func:        r.EntryFunc,
-						Scenario:    r.Name,
-						RealResidue: r.Residue.Summary(),
-						LedgerClaim: fmt.Sprintf("row %s undo=%q", row.ID, row.Undo),
-						Detail:      "ledger claims Refs.Advance is compensated while real mirrors retain surviving ref deltas",
-					})
-				}
-			}
-		}
-		if len(r.Residue.Files) > 0 {
-			for _, row := range fv.Failures {
-				if strings.Contains(row.Step, port) && containsLabel(row.Committed, "Files.Rename") && !strings.Contains(row.Undo, "NONE(Files.Rename") && strings.Contains(row.Undo, "Files.RenameBack") {
-					addOnce("hidden-file:"+r.EntryFunc+":"+row.ID, Discrepancy{
-						Kind:        "HiddenResidue",
-						Func:        r.EntryFunc,
-						Scenario:    r.Name,
-						RealResidue: r.Residue.Summary(),
-						LedgerClaim: fmt.Sprintf("row %s undo=%q", row.ID, row.Undo),
-						Detail:      "ledger claims Files.Rename is compensated while real manifest files retain surviving deltas",
-					})
-				}
-			}
+		if kind, claim := compareRun(r, f); kind != "" {
+			add(kind, claim)
 		}
 	}
 
-	// 3. Check for false SWALLOWED warnings on intentional non-error state transitions (InDoubt / Reverting).
+	// A state of trouble is how pinset reports a failure, so it must not count as ignoring one.
 	for _, f := range ir.Funcs {
 		for _, row := range f.Failures {
-			if slices.Contains(row.Flags, "SWALLOWED") && (strings.Contains(row.Action, "StateInDoubt") || strings.Contains(row.Action, "StateReverting")) {
-				addOnce("swallowed:"+f.Name+":"+row.ID, Discrepancy{
-					Kind:        "FalseSwallowed",
+			if slices.Contains(row.Flags, "SWALLOWED") && !slices.ContainsFunc(row.Lands, func(state string) bool {
+				return state != "StateInDoubt" && state != "StateReverting" && state != "StateQuarantined" && state != "StateRolledBack"
+			}) {
+				out = append(out, Discrepancy{
+					Kind:        KindFalseSwallowed,
 					Func:        f.Name,
 					Scenario:    row.ID + " " + row.Step,
-					RealResidue: "explicit non-error landing state with non-zero Cause",
+					RealResidue: "explicit landing state with non-zero Cause",
 					LedgerClaim: fmt.Sprintf("row %s flagged SWALLOWED (on_failure=%q)", row.ID, row.Action),
 					Detail:      "state machine explicitly encodes failure in returned PinState+Cause, not a swallowed error",
 				})
 			}
 		}
 	}
-
 	return out
-}
-
-func containsLabel(items []string, prefix string) bool {
-	for _, it := range items {
-		if strings.HasPrefix(it, prefix) {
-			return true
-		}
-	}
-	return false
 }
 
 // FormatReport renders discrepancies as a concise table for test logs and dogfooding reports.

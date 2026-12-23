@@ -40,13 +40,12 @@ func buildGoscopeViewJSON(t *testing.T) []byte {
 	return out
 }
 
-func plannedWorld(t *testing.T) (*oracle.World, domain.Session) {
-	t.Helper()
+func freshWorld() (*oracle.World, domain.EvPlan) {
 	w := oracle.NewWorld(
 		map[string]domain.OID{"a": "oid-old", "b": "oid-old", "c": "oid-old"},
 		map[string]string{"live": "old-manifest\n"},
 	)
-	ev := domain.EvPlan{
+	return w, domain.EvPlan{
 		ID:     "sess-oracle",
 		Target: "oid-new",
 		Mirrors: domain.Mirrors{
@@ -60,6 +59,11 @@ func plannedWorld(t *testing.T) (*oracle.World, domain.Session) {
 			Backup: "backup-sess-oracle",
 		},
 	}
+}
+
+func plannedWorld(t *testing.T) (*oracle.World, domain.Session) {
+	t.Helper()
+	w, ev := freshWorld()
 	s, err := w.Dispatch(domain.Session{}, ev)
 	if err != nil || s.State != domain.StatePlanned {
 		t.Fatalf("plan failed: state=%v err=%v", s.State, err)
@@ -165,46 +169,164 @@ func TestOraclePromoteFaultMatrixAndLedgerComparison(t *testing.T) {
 				}
 			}
 
-			runs = append(runs,
-				oracle.RunResult{
-					Name:      name,
-					EntryFunc: "promoteBatch",
-					FaultSeq:  call.Seq,
-					FaultCall: call,
-					Fault:     m.fault,
-					Landing:   got,
-					Err:       derr,
-					Trace:     tr,
-					Residue:   res,
-				},
-				oracle.RunResult{
-					Name:      name,
-					EntryFunc: "Dispatch",
-					FaultSeq:  call.Seq,
-					FaultCall: call,
-					Fault:     m.fault,
-					Landing:   got,
-					Err:       derr,
-					Trace:     tr,
-					Residue:   res,
-				},
-			)
+			for _, entry := range []string{"promoteBatch", "Dispatch"} {
+				runs = append(runs, oracle.RunResult{
+					Name: name, EntryFunc: entry, Event: "EvPromote", Start: s.State,
+					FaultCall: call, Fault: m.fault, Landing: got, Err: derr, Trace: tr, Residue: res,
+				})
+			}
 		}
 	}
 
-	// Compare all real faulted runs against the static v0.6 ledger.
-	discrepancies := oracle.CompareWithLedger(runs, ir)
-	t.Log("\n" + oracle.FormatReport(discrepancies))
+	t.Logf("%d runs compared", len(runs))
 
-	// Pin the known v0.6 gaps that this oracle exposes so Stage 3A passes transparently
-	// and Stage 3B / v0.7 fixes are clearly tracked.
-	kinds := make(map[string]bool)
-	for _, d := range discrepancies {
-		kinds[d.Kind] = true
+	// goscope v0.6 had 18 discrepancies here: no matrix column for Dispatch, no row for the ports
+	// that fail inside promoteBatch, and SWALLOWED on every landing in a state of trouble.
+	if ds := oracle.CompareWithLedger(runs, ir); len(ds) > 0 {
+		t.Errorf("the ledger does not tell what %d real runs did:\n%s", len(runs), oracle.FormatReport(ds))
 	}
-	for _, wantKind := range []string{"MissingDispatchMatrix", "MissingFailureRow", "FalseSwallowed"} {
-		if !kinds[wantKind] {
-			t.Errorf("expected oracle to report %s on goscope v0.6, got kinds=%v", wantKind, kinds)
+}
+
+// TestLedgerCoversEveryEvent injects a fault into every port call of every other event, too. Some
+// row of the ledger has to tell the truth about each run.
+func TestLedgerCoversEveryEvent(t *testing.T) {
+	ir, err := oracle.ParseViewJSON(buildGoscopeViewJSON(t))
+	if err != nil {
+		t.Fatalf("ParseViewJSON: %v", err)
+	}
+	// interrupted promotes with a fault at the nth call of a port.
+	interrupted := func(port string, nth int, f oracle.Fault) func() (*oracle.World, domain.Session, domain.Event) {
+		return func() (*oracle.World, domain.Session, domain.Event) {
+			probe, s := plannedWorld(t)
+			if _, err := probe.Dispatch(s, domain.EvPromote{}); err != nil {
+				t.Fatal(err)
+			}
+			w, s := plannedWorld(t)
+			left := nth
+			for _, c := range probe.Trace() {
+				if c.Port == port {
+					left--
+				}
+				if left == 0 {
+					w.SetFault(c.Seq, f)
+					break
+				}
+			}
+			got, err := w.Dispatch(s, domain.EvPromote{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.ClearFaults()
+			w.SnapshotBaseline()
+			return w, got, domain.EvRecover{}
+		}
+	}
+	unknown := oracle.Fault{Outcome: domain.OutcomeUnknown, ApplyEffect: true, Err: nil}
+	refused := oracle.Fault{Outcome: domain.OutcomeRejected, ApplyEffect: false, Err: oracle.ErrInjected}
+	planned := func(ev domain.Event) func() (*oracle.World, domain.Session, domain.Event) {
+		return func() (*oracle.World, domain.Session, domain.Event) {
+			w, s := plannedWorld(t)
+			return w, s, ev
+		}
+	}
+
+	var runs []oracle.RunResult
+	for _, sc := range []struct {
+		name, event, entry string
+		landing            domain.PinState // without a fault
+		start              func() (*oracle.World, domain.Session, domain.Event)
+	}{
+		{"plan", "EvPlan", "planBatch", domain.StatePlanned, func() (*oracle.World, domain.Session, domain.Event) {
+			w, ev := freshWorld()
+			return w, domain.Session{}, ev
+		}},
+		{"abort", "EvAbort", "abortBatch", domain.StateIdle, planned(domain.EvAbort{Acknowledge: false})},
+		{"inspect", "EvInspect", "inspectBatch", domain.StatePlanned, planned(domain.EvInspect{})},
+		{"recover-after-timeout", "EvRecover", "recoverBatch", domain.StateRolledBack, interrupted("Refs.Advance", 2, unknown)},
+		{"recover-after-publish", "EvRecover", "recoverBatch", domain.StateRolledBack, interrupted("Log.Append", 10, refused)},
+		{"recover-after-commit", "EvRecover", "recoverBatch", domain.StateCommitted, interrupted("Log.Save", 3, refused)},
+	} {
+		clean, s, ev := sc.start()
+		if got, err := clean.Dispatch(s, ev); err != nil || got.State != sc.landing {
+			t.Errorf("%s: the clean run landed in %s, err=%v; want %s", sc.name, oracle.StateConst(got.State), err, oracle.StateConst(sc.landing))
+		}
+		for _, call := range clean.Trace() {
+			faults := []oracle.Fault{refused}
+			if call.Port == "Refs.Restore" {
+				faults = append(faults, unknown, oracle.Fault{Outcome: domain.OutcomeUnknown, ApplyEffect: false, Err: nil})
+			}
+			for _, f := range faults {
+				w, s, ev := sc.start()
+				w.SetFault(call.Seq, f)
+				got, err := w.Dispatch(s, ev)
+				for _, entry := range []string{sc.entry, "Dispatch"} {
+					runs = append(runs, oracle.RunResult{
+						Name: fmt.Sprintf("%s-step%d-%s-outcome%d", sc.name, call.Seq, call.Port, f.Outcome), EntryFunc: entry, Event: sc.event, Start: s.State,
+						FaultCall: call, Fault: f, Landing: got, Err: err, Trace: w.Trace(), Residue: w.Residue(),
+					})
+				}
+			}
+		}
+	}
+	t.Logf("%d runs compared", len(runs))
+	if len(runs) < 60 {
+		t.Errorf("only %d runs; the scenarios no longer reach the code", len(runs))
+	}
+	if ds := oracle.CompareWithLedger(runs, ir); len(ds) > 0 {
+		t.Errorf("the ledger does not tell what %d real runs did:\n%s", len(runs), oracle.FormatReport(ds))
+	}
+}
+
+// TestComparisonNoticesWhatALedgerHides guards the comparison itself with the kinds of rows that
+// goscope v0.6 printed.
+func TestComparisonNoticesWhatALedgerHides(t *testing.T) {
+	w, s := plannedWorld(t)
+	fault := oracle.Fault{Outcome: domain.OutcomeUnknown, ApplyEffect: false, Err: nil}
+	clean, cs := plannedWorld(t)
+	if _, err := clean.Dispatch(cs, domain.EvPromote{}); err != nil {
+		t.Fatal(err)
+	}
+	advances := slices.DeleteFunc(clean.Trace(), func(c oracle.Call) bool { return c.Port != "Refs.Advance" })
+	w.SetFault(advances[1].Seq, fault)
+	got, err := w.Dispatch(s, domain.EvPromote{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := oracle.RunResult{
+		Name: "second advance", EntryFunc: "promoteBatch", Event: "EvPromote", Start: s.State,
+		FaultCall: advances[1], Fault: fault, Landing: got, Err: nil, Trace: w.Trace(), Residue: w.Residue(),
+	}
+	if left := run.Left(); !slices.Equal(left, []string{"Log.Save", "Log.Append", "Refs.Advance"}) {
+		t.Fatalf("the run left %v", left)
+	}
+	truth := oracle.FailureRow{
+		ID: "3.U", Step: "pinset.advanceOne > Refs.Advance", Action: "", Committed: nil, Unknown: []string{"Refs.Advance"}, Undo: "NONE(...)",
+		Residue: []string{"Log.Save", "Log.Append (prior iterations)", "Refs.Advance (prior iterations)", "Log.Append"},
+		Lands:   []string{"StateInDoubt"}, Flags: nil,
+	}
+	for _, tc := range []struct {
+		want   string
+		change func(*oracle.FailureRow, *oracle.StateMatrix)
+	}{
+		{"", func(*oracle.FailureRow, *oracle.StateMatrix) {}},
+		{oracle.KindMissingDispatchMatrix, func(_ *oracle.FailureRow, m *oracle.StateMatrix) { m.Events[0] = "internal/pinset.promoteBatch" }},
+		{oracle.KindMissingMove, func(_ *oracle.FailureRow, m *oracle.StateMatrix) { m.Cells[0][0] = "StateCommitted" }},
+		{oracle.KindMissingFailureRow, func(r *oracle.FailureRow, _ *oracle.StateMatrix) { r.ID = "3.E" }},
+		{oracle.KindMissingLanding, func(r *oracle.FailureRow, _ *oracle.StateMatrix) { r.Lands = []string{"StateRolledBack"} }},
+		{oracle.KindHiddenResidue, func(r *oracle.FailureRow, _ *oracle.StateMatrix) { r.Residue = []string{"Log.Save", "Log.Append"} }},
+		{oracle.KindHiddenResidue, func(r *oracle.FailureRow, _ *oracle.StateMatrix) { r.Unknown = nil }},
+		{oracle.KindInventedResidue, func(r *oracle.FailureRow, _ *oracle.StateMatrix) { r.Residue = append(r.Residue, "Files.Rename") }},
+		{oracle.KindFalseSwallowed, func(r *oracle.FailureRow, _ *oracle.StateMatrix) { r.Flags = []string{"SWALLOWED"} }},
+	} {
+		row := truth
+		m := oracle.StateMatrix{State: "PinState", States: []string{"StatePlanned"}, Events: []string{"internal/pinset.Dispatch(EvPromote)"}, Cells: [][]string{{"StateCommitted|StateInDoubt (via StateApplying)"}}}
+		tc.change(&row, &m)
+		ds := oracle.CompareWithLedger([]oracle.RunResult{run}, oracle.ViewIR{
+			Version: 3, Module: "", Matrices: []oracle.StateMatrix{m},
+			Funcs: []oracle.FuncView{{ID: "internal/pinset.promoteBatch", Name: "promoteBatch", Failures: []oracle.FailureRow{row}}},
+		})
+		if tc.want == "" && len(ds) != 0 || tc.want != "" && (len(ds) != 1 || ds[0].Kind != tc.want) {
+			t.Errorf("want %q, got:\n%s", tc.want, oracle.FormatReport(ds))
 		}
 	}
 }

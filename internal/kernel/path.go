@@ -540,6 +540,7 @@ func (m *Module) objectID(obj types.Object) string {
 	if !ok {
 		id = len(m.ids) + 1
 		m.ids[obj] = id
+		m.locals = append(m.locals, obj)
 	}
 	return strconv.Itoa(id)
 }

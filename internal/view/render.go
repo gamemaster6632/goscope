@@ -191,6 +191,9 @@ func renderFunc(out *budget.Layout, f FuncView) {
 	}
 	fn.Item(rankDetail, "effects: "+rowPair(f.InferredEffects, f.DeclaredEffects, f.HasEffects))
 	fn.Item(rankDetail, "errors: "+rowPair(f.InferredErrors, f.DeclaredErrors, f.HasErrors))
+	if len(f.ConditionalUndo) > 0 {
+		fn.Item(rankDetail, "undo on some paths only: "+braces(f.ConditionalUndo))
+	}
 
 	b := fn.Block("steps")
 	b.Head(rankDetail, "choreography:")

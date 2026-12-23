@@ -90,7 +90,12 @@ func buildModuleIndex(pkgs []*packages.Package) *moduleIndex {
 				if o.Name() == "_" || o.Val() == nil {
 					continue
 				}
-				if named, ok := types.Unalias(o.Type()).(*types.Named); ok {
+				// Only the package that declares the type decides that it is an enum, and only in the
+				// code it ships: a test fixture may give any string or integer type a constant.
+				if strings.HasSuffix(pkg.Fset.Position(o.Pos()).Filename, "_test.go") {
+					continue
+				}
+				if named, ok := types.Unalias(o.Type()).(*types.Named); ok && named.Obj().Pkg() == o.Pkg() {
 					if _, isBasic := named.Underlying().(*types.Basic); isBasic {
 						k := typeKey(named)
 						valKey := o.Val().ExactString()

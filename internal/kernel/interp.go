@@ -48,11 +48,22 @@ func (m *Module) enter(f *Func, args []*Abs, caller *tracked) []Exit {
 	if exits, ok := m.exits[key]; ok {
 		return exits
 	}
+	m.active[f.Key] = true
+	exits := fl.run(fl.entry(args, caller))
+	delete(m.active, f.Key)
+	if m.fuel > 0 {
+		m.exits[key] = exits
+	}
+	return exits
+}
+
+// entry is the path on which the function is entered with the given arguments, the receiver first.
+func (fl *Flow) entry(args []*Abs, caller *tracked) *Path {
 	p := fl.NewPath()
 	p.states = caller.clone()
 	p.states.vars = make(map[types.Object]*Abs)
 	p.states.stored, p.states.examined, p.states.received = States{}, false, true
-	sig, ok := f.Obj.Type().(*types.Signature)
+	sig, ok := fl.f.Obj.Type().(*types.Signature)
 	for i, v := range fl.inputs() {
 		// The packed slice of a variadic call is not modelled.
 		if ok && i < len(args) && !(sig.Variadic() && i >= len(fl.inputs())-1) {
@@ -60,13 +71,7 @@ func (m *Module) enter(f *Func, args []*Abs, caller *tracked) []Exit {
 		}
 	}
 	fl.zeroResults(p.states)
-	m.active[f.Key] = true
-	exits := fl.run(p)
-	delete(m.active, f.Key)
-	if m.fuel > 0 {
-		m.exits[key] = exits
-	}
-	return exits
+	return p
 }
 
 // unknownExits is the top element: any result, either outcome, and any state stored.
@@ -373,32 +378,15 @@ func exprsOf(names []*ast.Ident) []ast.Expr {
 }
 
 func (it *interp) ret(x *ast.ReturnStmt, p *Path) {
-	if len(x.Results) > 0 {
-		for _, h := range it.fl.handoffs(x.Results, p) {
-			it.exit(h)
-		}
-		return
+	for _, h := range it.fl.handoffs(x.Results, p) {
+		it.exit(h)
 	}
-	h := handoff{t: p.states}
-	for i := range it.sig.Results().Len() {
-		v := it.sig.Results().At(i)
-		var val *Abs
-		if !it.fl.wild[v] {
-			val = p.states.vars[v]
-		}
-		h.vals, h.typs = append(h.vals, val), append(h.typs, v.Type())
-	}
-	it.exit(h)
 }
 
 // exit records one way out of the function.
 func (it *interp) exit(h handoff) {
-	failed := it.fl.failed(h)
-	for i, v := range h.vals {
-		h.vals[i] = interfaceNil(v, it.sig.Results().At(i).Type())
-	}
-	e := Exit{Results: h.vals, Failed: failed, stored: h.t.stored, written: it.fl.m.written(h), examined: h.t.examined, inputs: h.t.inputs}
-	key := e.key()
+	e := it.fl.exit(h)
+	key := e.Key()
 	if i, ok := it.seen[key]; ok {
 		// Paths returning the same values agree only on what all of them established.
 		it.exits[i].inputs = commonLimits(it.exits[i].inputs, e.inputs)
@@ -406,6 +394,19 @@ func (it *interp) exit(h handoff) {
 	}
 	it.seen[key] = len(it.exits)
 	it.exits = append(it.exits, e)
+}
+
+// exit describes a return to a caller.
+func (fl *Flow) exit(h handoff) Exit {
+	failed := fl.failed(h)
+	if sig, ok := fl.f.Obj.Type().(*types.Signature); ok {
+		for i, v := range h.vals {
+			if i < sig.Results().Len() {
+				h.vals[i] = interfaceNil(v, sig.Results().At(i).Type())
+			}
+		}
+	}
+	return Exit{Results: h.vals, Failed: failed, stored: h.t.stored, written: fl.m.written(h), examined: h.t.examined, inputs: h.t.inputs}
 }
 
 // Clauses splits the body of a switch into its case clauses and its default.

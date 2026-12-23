@@ -246,7 +246,7 @@ func buildFunc(a *analyzer, x *funcCtx, leaves map[string]Leaf) (FuncView, bool)
 
 	v := a.newMachine(x)
 	v.run()
-	fv.Failures = v.ledger()
+	fv.Failures, fv.ConditionalUndo = v.ledger(), v.sometimes()
 	return fv, v.truncated
 }
 
@@ -581,7 +581,8 @@ func fillLedger(m *kernel.Module, ctxs []*funcCtx, prog *Program) {
 	if len(ctxs) > 0 {
 		ledger.Notes = append(ledger.Notes,
 			"port parameters are assumed non-nil",
-			"ledger model: one operation fails per path (an undo may fail again); loops run zero or one time")
+			"ledger model: one operation fails per path (an undo may fail again); a loop is one iteration after any number of earlier ones, or none",
+			"compensations are matched to effects by result, then by parameter; what cannot be matched stays NONE")
 	}
 	slices.Sort(ledger.Notes)
 }

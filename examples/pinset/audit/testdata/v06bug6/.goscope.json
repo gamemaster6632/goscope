@@ -1,0 +1,6 @@
+{
+  "logic_packages": ["internal/txn"],
+  "ports": {
+    "Renamed.Apply": {"kind": "external", "outcome": "three_valued"}
+  }
+}

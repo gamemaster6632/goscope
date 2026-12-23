@@ -77,7 +77,7 @@ Generated files (`// Code generated ... DO NOT EDIT.`) are automatically skipped
 }
 ```
 
-Entries are module-relative package directories (subpackages included). A port key is `Interface.Method`, or `pkg/dir.Interface.Method` when the name is ambiguous. `kind` is `read`, `write`, `external`, or `undo` (which requires `compensates`); `outcome` is `three_valued` or `error`. An interface is a port if a `ports` key names it or it carries `//goscope:port`. A port operation without a contract is listed as `ASSUMED kind=external`.
+Entries are module-relative package directories (subpackages included). A port key is `Interface.Method`, or `pkg/dir.Interface.Method` when the name is ambiguous. `kind` is `read`, `write`, `external`, or `undo` (which requires `compensates`); `outcome` is `three_valued` or `error`. A `three_valued` method must return an enum of this module with exactly three constants, whose names end in `Done`, `Rejected`, and `Unknown`, or a struct with one such field; otherwise `check` fails. An interface is a port if a `ports` key names it or it carries `//goscope:port`. A port operation without a contract is listed as `ASSUMED kind=external`.
 
 | Rule ID | Requirement |
 | :--- | :--- |
@@ -113,9 +113,23 @@ The [audiotune Round 2 log](examples/audiotune/DOGFOOD_FEEDBACK.md) records thre
 
 ## Semantic View
 
-`goscope view` folds the typed AST (not SSA) into a deterministic IR and prints state×event matrices, then the assumptions relied on (unclassified calls, port contracts, possible aborts, elided pure leaves with content hashes), then, per function, the ordered effects with verbatim guards and a ledger of what is committed, unknown, and compensable if each step fails. Hazards are flagged inline as `!UNCHECKED`, `!SWALLOWED`, `!CONTINUES(...)`, and `!UNDO-WHILE-UNKNOWN`, and summarized as `ledger_warnings=N`.
+`goscope view` folds the typed AST (not SSA) into a deterministic IR and prints state×event matrices, then the assumptions relied on (unclassified calls, port contracts, possible aborts, elided pure leaves with content hashes), then, per function, the ordered effects with verbatim guards and a ledger of what is committed, unknown, and compensable if each step fails. Hazards are flagged inline and summarized as `ledger_warnings=N`.
+
+| Flag | Meaning |
+| :--- | :--- |
+| `!UNCHECKED` | nothing looks at the failure |
+| `!SWALLOWED` | the function reports success. Handing back a state that no successful path returns, such as `StateInDoubt`, reports the failure |
+| `!CONTINUES(...)` | these effects commit after the failure |
+| `!UNKNOWN-IGNORED` | the outcome is unknown, and the function changes more or reports success |
+| `!UNDO-WHILE-UNKNOWN` | something is taken back that the unknown operation may rely on |
 
 **Paths.** The ledger lists only paths whose guards agree. A pure condition keeps its truth value until a variable it mentions is reassigned, so no row takes `if p.Audio` before a failure and skips the same test during the rollback. Negation, `==` and `!=`, `&&` and `||`, and Boolean locals such as `needed := p.Audio && p.Admin` are followed. Apart from that, conditions are compared as written and not solved: `n > 5` does not rule out `n < 3`.
+
+**Undos.** An undo cancels only the call it was made for. The two are matched by the forward call's result if the undo receives it, otherwise by parameters of the same name and type, or by position. `RenameBack("staged", "live")` leaves an earlier `Rename("live", "backup")` in place, and the row says `NONE(Rename("live", "backup"))`. What cannot be matched stays `NONE`.
+
+**Loops.** `X (prior iterations)` stands for the `X` calls of all earlier iterations. Only a loop whose undo depends on the loop variable takes them back; undoing the current step does not. An effect on a branch that returns does not count for later iterations.
+
+**Calls.** A logic function is explored again at every call, with the caller's arguments and state. Its failures appear in the caller as `callee > Port`, also when it returns no error, and errors that it cannot return there do not appear. `Undo?` is a compensation that only some paths through the callee run. If paths differ only in what such a callee leaves behind, the ledger keeps the one that leaves least and one that leaves everything any of them does. `=> StateX` names the state handed back when the return statement does not.
 
 **States.** A matrix cell says what the code does when the function is entered in that state, no matter which function writes the next one. A call to a pure helper is summarized by the states it can write, by whether it hands on the one it was given, and by whether that can be determined at all.
 
@@ -126,13 +140,14 @@ The [audiotune Round 2 log](examples/audiotune/DOGFOOD_FEEDBACK.md) records thre
 | `unknown` | the next state cannot be determined, or a port chooses it |
 | `reject`, `reject(StateA)` | every path returns an error; in the second form, `StateA` was passed to a port before that |
 | `UNHANDLED`, `UNHANDLED(StateA)` | no guard looks at the state, or no `case` takes it |
+| `StateA (via StateB)` | it returns `StateA`; `StateB` was only passed to a port on the way |
 | `StateA (declared)` | the code does not show a next state; the directive names `StateA` |
 | `same (declared StateA)`, `unknown (declared StateA)` | the code does not bear out its directive |
 
-Alternatives are joined by `|`, and `(default)` marks a state that a `default` clause takes. A directive never replaces what the code does.
+Alternatives are joined by `|`, and `(default)` marks a state that a `default` clause takes. A directive never replaces what the code does. A function that switches on a sealed event gets one column per variant. It needs no directive and no look at the state if it calls a function that has a column.
 
 **Budget.** Output is capped by `-budget`. If it does not fit, space goes first to the header, the matrices, and the findings that take one line, then to unknown effects and port contracts, then to the other assumptions, and only then to the functions: their headings, flagged ledger rows, and last everything else. A section that is cut ends with a count such as `... +24 ledger rows omitted`.
 
-`goscope view-diff` compares two IRs built over the union of both sides' scopes. `EMPTY` means the IRs are equal. That is not a proof of behavioural equivalence, and a structural refactoring is reported even when it preserves behaviour.
+`goscope view-diff` compares two IRs built over the union of both sides' scopes. `EMPTY` means the IRs are equal. That is not a proof of behavioural equivalence, and a structural refactoring is reported even when it preserves behaviour. If anything changed, the report starts with at most 12 risks: compensation lost or made conditional, unknown outcomes ignored, no longer tracked, or landing in another state, and effects that are newly left behind. They point into the full diff and are not a verdict; `RISK none found` covers only these kinds.
 
-Limits of the model: the ledger assumes one failing operation per path (an undo may also fail), runs loops zero or one time, and assumes port parameters are non-nil. Neither it nor the matrices cover values outside the declared constants of an enum, concurrency, or crashes between steps. A state kept in a slice, a map, or behind a pointer is `unknown`.
+Limits of the model: the ledger assumes one failing operation per path (an undo may also fail) and non-nil port parameters. After a failure, everything but undos succeeds, so a second probe that also times out has no row. A loop is explored as one iteration after any number of earlier ones, or as none, so a complete rollback loop also gets a row in which it does not run. Neither it nor the matrices cover values outside the declared constants of an enum, concurrency, or crashes between steps. A state kept in a slice, a map, or behind a pointer is `unknown`.

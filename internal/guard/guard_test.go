@@ -480,6 +480,55 @@ func TestUnnamedParam(*testing.T) {
 	}
 }
 
+// A constant of a plain type in a test file, or in a package that only uses the type, must not make
+// production switches over that type incomplete. Real enums are still checked everywhere.
+func TestGuardFindsEnumsWhereTheyAreDeclared(t *testing.T) {
+	const uses = `
+
+import "example.com/ids/domain"
+
+func %s(id domain.OID, mode domain.Mode) int {
+	switch id {
+	case "a", "b":
+		return 1
+	default:
+	}
+	switch mode {
+	case domain.Slow:
+		return 2
+	}
+	return 0
+}
+`
+	dir := writeFixture(t, map[string]string{
+		"go.mod":                "module example.com/ids\n\ngo 1.24\n",
+		"domain/domain.go":      "package domain\n\ntype OID string\n\ntype Mode int\n\nconst (\n\tSlow Mode = iota\n\tFast\n)\n",
+		"domain/domain_test.go": "package domain\n\nconst fixtureOID OID = \"fixture\"\n\nconst Turbo Mode = 2\n",
+		"policy/policy.go":      "package policy" + strings.Replace(uses, "%s", "Rank", 1),
+		"policy/known.go":       "package policy\n\nimport \"example.com/ids/domain\"\n\nconst Zero = domain.OID(\"0\")\n",
+		"policy/policy_test.go": "package policy\n\nimport \"example.com/ids/domain\"\n\nconst oldOID = domain.OID(\"old\")\n",
+		"policy/outer_test.go":  "package policy_test" + strings.Replace(uses, "%s", "rank", 1) + "\nconst newOID = domain.OID(\"new\")\n",
+	})
+	ws, err := loader.Load(loader.Options{Dir: dir, Patterns: []string{"./..."}, IncludeTests: true})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	var got []string
+	for _, f := range guard.Run(ws, guard.Options{MaxBytes: 20000}).Findings {
+		if f.Rule == guard.RuleSwitchExhaustive {
+			got = append(got, f.File+" "+f.Message)
+		}
+	}
+	if len(got) != 2 {
+		t.Fatalf("want one finding per file with an incomplete switch over Mode, got %q", got)
+	}
+	for _, g := range got {
+		if !strings.Contains(g, "Mode") || !strings.Contains(g, "Fast") || strings.Contains(g, "Turbo") || strings.Contains(g, "OID") {
+			t.Errorf("only Fast is missing, got %q", g)
+		}
+	}
+}
+
 func TestGuardNoFalsePositivesOnIdiomaticGo(t *testing.T) {
 	dir := writeFixture(t, map[string]string{
 		"go.mod": "module example.com/idiom\n\ngo 1.24\n",

@@ -47,12 +47,7 @@ func newFuncCtx(m *kernel.Module, f *kernel.Func) *funcCtx {
 		names: make(map[*types.Var]string),
 		sites: make(map[*ast.CallExpr]*opSite),
 	}
-	x.canon.Local = func(v *types.Var) string {
-		if n, ok := x.names[v]; ok {
-			return n
-		}
-		return "$?"
-	}
+	x.canon.Local = func(v *types.Var) string { return x.nameOf(v) }
 	x.nameLocals()
 	if f.Decl.Body != nil {
 		ast.Inspect(f.Decl.Body, func(n ast.Node) bool {
@@ -182,6 +177,16 @@ func (x *funcCtx) nameLocals() {
 		}
 		return true
 	})
+}
+
+// nameOf returns the canonical name of a local variable.
+func (x *funcCtx) nameOf(o types.Object) string {
+	if v, ok := o.(*types.Var); ok {
+		if n, ok := x.names[v]; ok {
+			return n
+		}
+	}
+	return "$?"
 }
 
 // src renders source on one line; comments and layout are dropped.
