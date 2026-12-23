@@ -30,6 +30,7 @@ type funcCtx struct {
 	m     *kernel.Module
 	f     *kernel.Func
 	info  *types.Info
+	flow  *kernel.Flow
 	canon *kernel.Canonizer
 	names map[*types.Var]string
 	sites map[*ast.CallExpr]*opSite
@@ -41,6 +42,7 @@ func newFuncCtx(m *kernel.Module, f *kernel.Func) *funcCtx {
 		m:     m,
 		f:     f,
 		info:  f.Pkg.TypesInfo,
+		flow:  m.Flow(f),
 		canon: m.NewCanonizer(f.Pkg.TypesInfo),
 		names: make(map[*types.Var]string),
 		sites: make(map[*ast.CallExpr]*opSite),

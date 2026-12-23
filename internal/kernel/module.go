@@ -98,6 +98,13 @@ type Module struct {
 	portShort map[string]int
 	ws        *loader.Workspace
 	rows      map[string]*Row
+
+	flows  map[string]*Flow
+	exits  map[string][]Exit    // function, arguments, and context -> the ways it returns
+	active map[string]bool      // functions being interpreted
+	fuel   int                  // statements the current question may still interpret
+	ids    map[types.Object]int // numbers of the local variables, module-wide
+	steady map[string]bool      // whether a pure function is deterministic
 }
 
 // Configured reports whether the config opts any package into the kernel.
@@ -146,8 +153,10 @@ func NewModule(ws *loader.Workspace, cfg config.Config) *Module {
 		typeSpecs: make(map[string]*ast.TypeSpec),
 		portShort: make(map[string]int),
 		ws:        ws,
-		rows:      make(map[string]*Row),
+		ids:       make(map[types.Object]int),
+		steady:    make(map[string]bool),
 	}
+	m.forgetRoles()
 	for _, p := range ws.EffectivePackages() {
 		if p.TypesInfo == nil || p.Types == nil || strings.HasSuffix(p.PkgPath, "_test") || !inModule(p.PkgPath, ws.ModPath) {
 			continue
@@ -182,7 +191,15 @@ func (m *Module) Widen(logic, pure []string) {
 			m.Pure = append(m.Pure, e)
 		}
 	}
+	m.forgetRoles()
+}
+
+// forgetRoles drops every memo that depends on which discipline governs which package.
+func (m *Module) forgetRoles() {
 	m.rows = make(map[string]*Row)
+	m.flows = make(map[string]*Flow)
+	m.exits = make(map[string][]Exit)
+	m.active = make(map[string]bool)
 }
 
 // PortOp names one operation of a declared port.

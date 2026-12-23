@@ -5,6 +5,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,6 +32,8 @@ type Outcome struct {
 	Done     *types.Const
 	Rejected *types.Const
 	Unknown  *types.Const
+
+	field *types.Var
 }
 
 // OutcomeOf returns the three-valued shape of t, or nil.
@@ -51,7 +54,7 @@ func (m *Module) OutcomeOf(t types.Type) *Outcome {
 			if found != nil {
 				return nil
 			}
-			o.Field = st.Field(i).Name()
+			o.Field, o.field = st.Field(i).Name(), st.Field(i)
 			found = o
 		}
 	}
@@ -544,20 +547,88 @@ func (c *checker) declaredRows(d *ast.FuncDecl, file *ast.File, obj *types.Func)
 	if len(resolved) == 0 {
 		return
 	}
-	declared := make(map[string]map[string]bool)
-	for _, t := range resolved {
-		if declared[t.Enum.Key] == nil {
-			declared[t.Enum.Key] = make(map[string]bool)
+	for _, enum := range transitionEnums(resolved) {
+		targets := make(map[string]bool)
+		for _, t := range resolved {
+			if t.Enum == enum {
+				for _, to := range t.To {
+					targets[to.Val().ExactString()] = true
+				}
+			}
 		}
-		for _, to := range t.To {
-			declared[t.Enum.Key][to.Val().ExactString()] = true
+		written := make(map[string]bool)
+		c.writtenStates(d.Body, func(pos token.Pos, e *Enum, v constant.Value) {
+			if e == enum && !targets[v.ExactString()] {
+				written[v.ExactString()] = true
+				rowFail("%s writes state %s outside its declared //goscope:transition targets", d.Name.Name, v.ExactString())
+			}
+		})
+		c.movedStates(f, enum, resolved, written, rowFail)
+	}
+}
+
+// transitionEnums lists the state types the directives of one function speak about.
+func transitionEnums(resolved []ResolvedTransition) []*Enum {
+	var out []*Enum
+	for _, t := range resolved {
+		if !slices.Contains(out, t.Enum) {
+			out = append(out, t.Enum)
 		}
 	}
-	c.writtenStates(d.Body, func(pos token.Pos, enum *Enum, v constant.Value) {
-		if to := declared[enum.Key]; to != nil && !to[v.ExactString()] {
-			rowFail("%s writes state %s outside its declared //goscope:transition targets", d.Name.Name, v.ExactString())
+	return out
+}
+
+// movedStates enters the function in every state of the enum and compares the states it hands on,
+// whoever computes them, with the declared transitions. A move the analysis cannot follow leaves
+// the declaration unverified, which is a finding too. reported holds the undeclared targets already
+// found in the function's own body.
+func (c *checker) movedStates(f *Func, enum *Enum, resolved []ResolvedTransition, reported map[string]bool, fail func(string, ...any)) {
+	fl := c.m.Flow(f)
+	sub := fl.Subject(enum)
+	name := f.Decl.Name.Name
+	sources := enum.Members
+	if sub.Root == nil {
+		sources = []*types.Const{nil} // it creates states without receiving one
+	}
+	var unclear []string
+	for _, from := range sources {
+		allowed := make(map[string]bool)
+		known := from == nil
+		source, state := "a new value", ""
+		if from != nil {
+			source, state = from.Name(), from.Val().ExactString()
 		}
-	})
+		for _, t := range resolved {
+			if t.Enum != enum || (from != nil && !slices.Contains(t.From, from)) {
+				continue
+			}
+			known = true
+			for _, to := range t.To {
+				allowed[to.Val().ExactString()] = true
+			}
+		}
+		moves := fl.Moves(sub, state)
+		if moves.Unknown {
+			unclear = append(unclear, source)
+		}
+		var undeclared []string
+		for _, to := range enum.Members {
+			val := to.Val().ExactString()
+			if slices.Contains(moves.Writes, val) && val != state && !allowed[val] && !(known && reported[val]) {
+				undeclared = append(undeclared, to.Name())
+			}
+		}
+		switch {
+		case len(undeclared) == 0:
+		case known:
+			fail("%s moves %s to %s, outside its declared //goscope:transition targets", name, source, strings.Join(undeclared, ", "))
+		default:
+			fail("%s accepts undeclared source state %s and moves it to %s (add it to //goscope:transition, or reject it)", name, source, strings.Join(undeclared, ", "))
+		}
+	}
+	if len(unclear) > 0 {
+		fail("%s hands on a state that cannot be determined when it starts from %s, so its //goscope:transition is unverified (set the state to a constant, directly or in a pure helper)", name, strings.Join(unclear, ", "))
+	}
 }
 
 // writtenStates visits enum constants that flow into data, skipping comparisons and case labels.

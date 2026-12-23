@@ -2,9 +2,9 @@ package view
 
 import (
 	"go/ast"
-	"go/constant"
 	"go/token"
 	"go/types"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,7 +16,11 @@ import (
 // The executor is a single-fault abstract machine over the structured syntax. Every operation
 // forks into success and each of its failure fates; after the first fault later operations
 // succeed, except undo operations, which may fail once more. Predicates it cannot decide are
-// kept verbatim and explored both ways. Loops are unrolled zero or one time.
+// kept verbatim and explored both ways, and each path remembers the pure ones it assumed until a
+// variable they mention is reassigned. Loops are unrolled zero or one time.
+//
+// For a state matrix the machine starts from one state instead and follows the state values, so
+// every operation may fail, any number of times.
 
 const maxPaths = 4096
 
@@ -46,32 +50,6 @@ type value struct {
 	field  string // struct field carrying a three-valued outcome
 }
 
-type ternary int
-
-const (
-	undecided ternary = iota
-	yes
-	no
-)
-
-func truth(b bool) ternary {
-	if b {
-		return yes
-	}
-	return no
-}
-
-func (t ternary) not() ternary {
-	switch t {
-	case yes:
-		return no
-	case no:
-		return yes
-	case undecided:
-	}
-	return undecided
-}
-
 //goscope:partial
 type fault struct {
 	site      int
@@ -86,7 +64,8 @@ type fault struct {
 
 //goscope:partial
 type pstate struct {
-	env       map[types.Object]value
+	env       map[types.Object]value // results of operations
+	path      *kernel.Path           // pure guards assumed so far and, for a matrix, state values
 	committed []string
 	fault     *fault
 	trail     []string
@@ -100,12 +79,11 @@ type pstate struct {
 	errClass string // "ok", "nil", "error", "maybe"
 	exitAt   int    // source line of the terminating return
 
-	// State-matrix assumptions.
-	subject     string
-	written     []string
-	decided     bool
-	byDefault   bool
-	fellThrough bool
+	// State-matrix facts.
+	written     kernel.States // what the path did to the state, unless it returned an error
+	pinned      bool          // the assumed event variant has been bound
+	byDefault   bool          // a default clause took the state or event
+	fellThrough bool          // no clause took it
 }
 
 func (s *pstate) clone() *pstate {
@@ -114,11 +92,11 @@ func (s *pstate) clone() *pstate {
 	for k, v := range s.env {
 		c.env[k] = v
 	}
+	c.path = s.path.Clone()
 	c.committed = append([]string(nil), s.committed...)
 	c.trail = append([]string(nil), s.trail...)
 	c.trailC = append([]string(nil), s.trailC...)
 	c.undone = append([]string(nil), s.undone...)
-	c.written = append([]string(nil), s.written...)
 	if s.fault != nil {
 		f := *s.fault
 		f.unknown = append([]string(nil), s.fault.unknown...)
@@ -138,15 +116,14 @@ const (
 
 type cont func(*pstate, control)
 
-// assumption pins the state subject and, optionally, the sealed event variant of one matrix cell.
+// assumption fixes what one matrix cell is about: the path the function is entered on, with its
+// state set, and the variant of the sealed event it receives, if any.
 //
 //goscope:partial
 type assumption struct {
-	subject string // canonical source of the state expression
-	value   string // exact constant of the state
-	enum    *kernel.Enum
-	event   string // canonical source of the type-switch subject
-	variant string // TypeKey of the assumed variant
+	entry   *kernel.Path
+	event   string // source of the type-switch subject
+	variant *types.TypeName
 }
 
 // summary is the effect of calling a logic function, as seen by its caller.
@@ -193,8 +170,7 @@ func shortLabel(key string) string {
 type machine struct {
 	a         *analyzer
 	x         *funcCtx
-	nofault   bool
-	assume    *assumption
+	assume    *assumption // nil when building the ledger
 	budget    int
 	truncated bool
 	paths     []*pstate
@@ -215,10 +191,14 @@ func (v *machine) run() {
 	if v.x.f.Decl.Body == nil {
 		return
 	}
-	start := &pstate{env: make(map[types.Object]value)}
+	start := &pstate{env: make(map[types.Object]value), path: v.x.flow.NewPath()}
+	if v.assume != nil {
+		start.path = v.assume.entry
+	}
 	v.stmts(v.x.f.Decl.Body.List, start, func(s *pstate, c control) {
 		if c != ctlReturn {
 			s.ret, s.retCanon, s.errClass = "falls off the end", "end", "ok"
+			s.written, _ = v.x.flow.Returned(nil, s.path)
 		}
 		v.paths = append(v.paths, s)
 	})
@@ -253,22 +233,11 @@ func (v *machine) stmt(st ast.Stmt, s *pstate, k cont) {
 	case *ast.AssignStmt:
 		v.assign(n.Lhs, n.Rhs, n.Tok, s, k)
 	case *ast.DeclStmt:
-		gd, ok := n.Decl.(*ast.GenDecl)
-		if !ok || gd.Tok != token.VAR {
-			k(s, ctlNext)
+		if gd, ok := n.Decl.(*ast.GenDecl); ok && gd.Tok == token.VAR {
+			v.declare(gd.Specs, s, k)
 			return
 		}
-		var specs []ast.Stmt
-		for _, spec := range gd.Specs {
-			if vs, ok := spec.(*ast.ValueSpec); ok && len(vs.Values) > 0 {
-				lhs := make([]ast.Expr, len(vs.Names))
-				for i, id := range vs.Names {
-					lhs[i] = id
-				}
-				specs = append(specs, &ast.AssignStmt{Lhs: lhs, Tok: token.DEFINE, Rhs: vs.Values, TokPos: vs.Pos()})
-			}
-		}
-		v.stmts(specs, s, k)
+		k(s, ctlNext)
 	case *ast.ExprStmt:
 		if call, ok := ast.Unparen(n.X).(*ast.CallExpr); ok {
 			if site := v.x.sites[call]; site != nil {
@@ -279,6 +248,7 @@ func (v *machine) stmt(st ast.Stmt, s *pstate, k cont) {
 		k(s, ctlNext)
 	case *ast.IncDecStmt:
 		v.forget(n.X, s)
+		v.x.flow.Forget(n.X, s.path)
 		k(s, ctlNext)
 	case *ast.ReturnStmt:
 		v.ret(n, s, k)
@@ -300,9 +270,9 @@ func (v *machine) stmt(st ast.Stmt, s *pstate, k cont) {
 	case *ast.TypeSwitchStmt:
 		v.withInit(n.Init, s, func(s *pstate) { v.typeSwitch(n, s, k) }, k)
 	case *ast.ForStmt:
-		v.withInit(n.Init, s, func(s *pstate) { v.loop(n.Body, s, k) }, k)
+		v.withInit(n.Init, s, func(s *pstate) { v.loop(n, n.Body, n.Post, s, k) }, k)
 	case *ast.RangeStmt:
-		v.loop(n.Body, s, k)
+		v.loop(n, n.Body, nil, s, k)
 	case *ast.BranchStmt:
 		switch n.Tok {
 		case token.BREAK:
@@ -331,238 +301,278 @@ func (v *machine) withInit(init ast.Stmt, s *pstate, body func(*pstate), k cont)
 	})
 }
 
-// branch explores the arms a condition allows, recording undecided predicates after a fault.
-func (v *machine) branch(cond ast.Expr, s *pstate, then, els func(*pstate)) {
-	switch v.eval(cond, s) {
-	case yes:
-		then(s)
-	case no:
-		els(s)
-	case undecided:
-		disp, canon := v.x.src(cond), v.x.canon.String(cond)
-		if v.fork() {
-			other := s.clone()
-			other.predicate("unless "+disp, "unless "+canon)
-			defer els(other)
+func (v *machine) declare(specs []ast.Spec, s *pstate, k cont) {
+	if len(specs) == 0 {
+		k(s, ctlNext)
+		return
+	}
+	rest := func(s *pstate, _ control) { v.declare(specs[1:], s, k) }
+	vs, ok := specs[0].(*ast.ValueSpec)
+	if !ok || len(vs.Values) == 0 {
+		if ok {
+			v.x.flow.Declare(vs.Names, s.path)
 		}
-		s.predicate("when "+disp, "when "+canon)
-		then(s)
+		rest(s, ctlNext)
+		return
+	}
+	lhs := make([]ast.Expr, len(vs.Names))
+	for i, id := range vs.Names {
+		lhs[i] = id
+	}
+	v.assign(lhs, vs.Values, token.DEFINE, s, rest)
+}
+
+// known answers for the predicates that the results of operations settle.
+func (v *machine) known(s *pstate) kernel.Known {
+	return func(x, y ast.Expr) kernel.Truth {
+		if y != nil {
+			return equal(v.valueOf(x, s), v.valueOf(y, s))
+		}
+		switch e := ast.Unparen(x).(type) {
+		case *ast.CallExpr:
+			if v.x.m.Classify(v.x.info, e).Label == "errors.Is" && len(e.Args) == 2 {
+				if a := v.valueOf(e.Args[0], s); a.kind == valError && !a.failed {
+					return kernel.No
+				}
+			}
+		case *ast.Ident:
+			if val := v.valueOf(e, s); val.kind == valConst {
+				return kernel.TruthOf(val.val == "true")
+			}
+		}
+		return kernel.Undecided
 	}
 }
 
-func (s *pstate) predicate(disp, canon string) {
-	if s.fault != nil {
-		s.trail = append(s.trail, "["+disp+"]")
-		s.trailC = append(s.trailC, "["+canon+"]")
+// settled judges a proposition by the results of operations alone.
+func (v *machine) settled(g *kernel.Prop, s *pstate) kernel.Truth {
+	return v.x.flow.Decide(g, nil, v.known(s))
+}
+
+// split assumes a proposition and its negation. The side that contradicts what the path has
+// already established is nil: no execution takes it.
+func (v *machine) split(g *kernel.Prop, s *pstate) (yes, no *pstate) {
+	known := v.known(s)
+	switch v.x.flow.Decide(g, s.path, known) {
+	case kernel.Yes:
+		return s, nil
+	case kernel.No:
+		return nil, s
+	case kernel.Undecided:
 	}
+	other := s.clone()
+	if v.x.flow.Assume(g, true, s.path, known) {
+		yes = s
+	}
+	if v.x.flow.Assume(g, false, other.path, known) {
+		no = other
+	}
+	return yes, no
+}
+
+// branch explores the arms a condition allows, recording after a fault the predicates that the
+// results of operations do not settle.
+func (v *machine) branch(cond ast.Expr, s *pstate, then, els func(*pstate)) {
+	v.inspect(cond, s)
+	g := v.x.flow.Guard(cond)
+	open := v.settled(g, s) == kernel.Undecided
+	yes, no := v.split(g, s)
+	implied := yes == nil || no == nil
+	if !implied && !v.fork() {
+		no = nil
+	}
+	if open {
+		disp, canon := v.x.src(cond), v.x.canon.String(cond)
+		yes.predicate("when "+disp, "when "+canon, implied)
+		no.predicate("unless "+disp, "unless "+canon, implied)
+	}
+	if yes != nil {
+		then(yes)
+	}
+	if no != nil {
+		els(no)
+	}
+}
+
+// predicate adds a condition to the trail of a faulted path. One that is implied by the path and
+// already shown is not repeated.
+func (s *pstate) predicate(disp, canon string, implied bool) {
+	if s == nil || s.fault == nil {
+		return
+	}
+	disp, canon = "["+disp+"]", "["+canon+"]"
+	if implied && slices.Contains(s.trail, disp) {
+		return
+	}
+	s.trail = append(s.trail, disp)
+	s.trailC = append(s.trailC, canon)
+}
+
+// inspect notes which failures a condition looks at.
+func (v *machine) inspect(cond ast.Expr, s *pstate) {
+	switch x := ast.Unparen(cond).(type) {
+	case *ast.UnaryExpr:
+		if x.Op == token.NOT {
+			v.inspect(x.X, s)
+		}
+	case *ast.BinaryExpr:
+		if x.Op == token.LAND || x.Op == token.LOR {
+			v.inspect(x.X, s)
+			v.inspect(x.Y, s)
+			return
+		}
+		v.observe(v.valueOf(x.X, s), s)
+		v.observe(v.valueOf(x.Y, s), s)
+	case *ast.CallExpr:
+		for _, a := range x.Args {
+			v.observe(v.valueOf(a, s), s)
+		}
+	}
+}
+
+// selection describes how a value or type switch picks its clause.
+//
+//goscope:partial
+type selection struct {
+	body   *ast.BlockStmt
+	closed bool // the clauses cover every value the operand can have
+	match  func(*ast.CaseClause) *kernel.Prop
+	// judge decides a clause by the results of operations alone and describes what stays open.
+	judge func(*ast.CaseClause, *pstate) (verdict kernel.Truth, disp, canon string)
+	enter func(*ast.CaseClause, *pstate) // runs before the body of a clause
+	pins  func(*pstate) bool             // the operand is the assumed state or event
 }
 
 func (v *machine) switchStmt(n *ast.SwitchStmt, s *pstate, k cont) {
-	after := func(next *pstate, c control) {
-		if c == ctlBreak {
-			c = ctlNext
-		}
-		k(next, c)
-	}
 	var tag value
-	var enum *kernel.Enum
-	subject := false
 	if n.Tag != nil {
 		tag = v.valueOf(n.Tag, s)
 		v.observe(tag, s)
-		subject = v.isSubject(n.Tag)
-		if tv, ok := v.x.info.Types[n.Tag]; ok {
-			enum = v.x.m.EnumOf(tv.Type)
-		}
 	}
-	var clauses []*ast.CaseClause
-	var dflt *ast.CaseClause
-	for _, raw := range n.Body.List {
-		if cc, ok := raw.(*ast.CaseClause); ok {
-			if cc.List == nil {
-				dflt = cc
-				continue
+	v.choose(&selection{
+		body: n.Body,
+		// A tag already known to lie outside the enum does pass the switch.
+		closed: v.x.flow.CoversEnum(n) && equal(tag, tag) != kernel.Yes,
+		match:  func(cc *ast.CaseClause) *kernel.Prop { return v.x.flow.Clause(n.Tag, cc) },
+		judge: func(cc *ast.CaseClause, s *pstate) (kernel.Truth, string, string) {
+			verdict := kernel.No
+			var preds, canon []string
+			for _, e := range cc.List {
+				t := kernel.Undecided
+				if n.Tag == nil {
+					v.inspect(e, s)
+					t = v.settled(v.x.flow.Guard(e), s)
+				} else {
+					t = equal(tag, v.valueOf(e, s))
+				}
+				if t == kernel.Yes {
+					return t, "", ""
+				}
+				if t == kernel.Undecided {
+					verdict = t
+					preds = append(preds, v.x.src(e))
+					canon = append(canon, v.x.canon.String(e))
+				}
 			}
-			clauses = append(clauses, cc)
-		}
-	}
-	covered := make(map[string]bool)
-	for _, cc := range clauses {
-		for _, e := range cc.List {
-			if tv, ok := v.x.info.Types[e]; ok && tv.Value != nil {
-				covered[tv.Value.ExactString()] = true
+			if n.Tag == nil {
+				return verdict, "when " + strings.Join(preds, " || "), "when " + strings.Join(canon, " || ")
 			}
-		}
-	}
-	exhaustive := enum != nil && len(enum.Members) > 0
-	if exhaustive {
-		for _, m := range enum.Members {
-			exhaustive = exhaustive && covered[m.Val().ExactString()]
-		}
-	}
+			return verdict, "when " + v.x.src(n.Tag) + " == " + strings.Join(preds, ", "),
+				"when " + v.x.canon.String(n.Tag) + " == " + strings.Join(canon, " || ")
+		},
+		enter: func(*ast.CaseClause, *pstate) {},
+		pins:  func(s *pstate) bool { return n.Tag != nil && v.x.flow.Inspects(n.Tag, s.path) },
+	}, s, k)
+}
 
+func (v *machine) typeSwitch(n *ast.TypeSwitchStmt, s *pstate, k cont) {
+	subject, _ := kernel.TypeSwitchSubject(n)
+	if subject == nil {
+		k(s, ctlNext)
+		return
+	}
+	disp := v.x.src(subject)
+	event := v.assume != nil && v.assume.variant != nil && v.assume.event == disp
+	if event && !s.pinned {
+		s.pinned = true
+		v.x.flow.AssumeType(subject, v.assume.variant.Type(), s.path)
+	}
+	v.choose(&selection{
+		body:   n.Body,
+		closed: v.x.flow.CoversSum(subject, n.Body),
+		match:  func(cc *ast.CaseClause) *kernel.Prop { return v.x.flow.TypeClause(subject, cc) },
+		judge: func(cc *ast.CaseClause, _ *pstate) (kernel.Truth, string, string) {
+			types, canon := v.x.exprs(cc.List)
+			return kernel.Undecided, "when " + disp + " is " + types, "when-type " + canon
+		},
+		enter: func(cc *ast.CaseClause, s *pstate) {
+			if cc.List == nil {
+				s.predicate("when "+disp+" is default", "when-type default", false)
+			}
+			v.x.flow.EnterClause(subject, cc, s.path)
+		},
+		pins: func(*pstate) bool { return event },
+	}, s, k)
+}
+
+func (v *machine) choose(sel *selection, s *pstate, k cont) {
+	clauses, dflt := kernel.Clauses(sel.body)
+	run := func(cc *ast.CaseClause, s *pstate) {
+		sel.enter(cc, s)
+		v.stmts(cc.Body, s, func(next *pstate, c control) {
+			if c == ctlBreak {
+				c = ctlNext
+			}
+			k(next, c)
+		})
+	}
+	// remains reports whether a value that matched none of the first i clauses can exist.
+	remains := func(i int, s *pstate) bool {
+		return dflt != nil || !sel.closed || slices.ContainsFunc(clauses[i:], func(cc *ast.CaseClause) bool {
+			return v.x.flow.Decide(sel.match(cc), s.path, v.known(s)) != kernel.No
+		})
+	}
 	var try func(i int, s *pstate)
 	try = func(i int, s *pstate) {
 		if i == len(clauses) {
-			switch {
-			case dflt != nil:
-				if subject {
-					s.decided, s.byDefault = true, true
-				}
-				v.stmts(dflt.Body, s, after)
-			default:
-				if subject {
-					s.fellThrough = true
-				}
-				k(s, ctlNext)
+			if dflt != nil {
+				s.byDefault = s.byDefault || sel.pins(s)
+				run(dflt, s)
+				return
 			}
+			s.fellThrough = s.fellThrough || sel.pins(s)
+			k(s, ctlNext)
 			return
 		}
-		cc := clauses[i]
-		match := no
-		var preds, canon []string
-		for _, e := range cc.List {
-			var t ternary
-			if n.Tag == nil {
-				t = v.eval(e, s)
-			} else {
-				t = v.equal(tag, v.valueOf(e, s))
-			}
-			if t == yes {
-				match = yes
-				break
-			}
-			if t == undecided {
-				match = undecided
-				preds = append(preds, v.x.src(e))
-				canon = append(canon, v.x.canon.String(e))
-			}
+		verdict, disp, canon := sel.judge(clauses[i], s)
+		yes, no := s, s
+		switch verdict {
+		case kernel.Yes:
+			no = nil
+		case kernel.No:
+			yes = nil
+		case kernel.Undecided:
+			yes, no = v.split(sel.match(clauses[i]), s)
+			yes.predicate(disp, canon, no == nil)
 		}
-		disp, key := strings.Join(preds, " || "), strings.Join(canon, " || ")
-		if n.Tag != nil {
-			disp, key = v.x.src(n.Tag)+" == "+strings.Join(preds, ", "), v.x.canon.String(n.Tag)+" == "+key
+		if no != nil && !remains(i+1, no) || yes != nil && no != nil && !v.fork() {
+			no = nil
 		}
-		switch match {
-		case yes:
-			if subject {
-				s.decided = true
-			}
-			v.stmts(cc.Body, s, after)
-		case no:
-			try(i+1, s)
-		case undecided:
-			// The last clause of an exhaustive switch on an unknown value is the only remainder.
-			last := exhaustive && i == len(clauses)-1 && dflt == nil
-			if !last && v.fork() {
-				other := s.clone()
-				defer try(i+1, other)
-			}
-			s.predicate("when "+disp, "when "+key)
-			v.stmts(cc.Body, s, after)
+		if yes != nil {
+			run(clauses[i], yes)
+		}
+		if no != nil {
+			try(i+1, no)
 		}
 	}
 	try(0, s)
 }
 
-func (v *machine) typeSwitch(n *ast.TypeSwitchStmt, s *pstate, k cont) {
-	after := func(next *pstate, c control) {
-		if c == ctlBreak {
-			c = ctlNext
-		}
-		k(next, c)
-	}
-	subject, _ := kernel.TypeSwitchSubject(n)
-	pinned := v.assume != nil && subject != nil && v.assume.event != "" && v.x.src(subject) == v.assume.event
-	var dflt *ast.CaseClause
-	var clauses []*ast.CaseClause
-	for _, raw := range n.Body.List {
-		if cc, ok := raw.(*ast.CaseClause); ok {
-			if cc.List == nil {
-				dflt = cc
-				continue
-			}
-			clauses = append(clauses, cc)
-		}
-	}
-	names := func(cc *ast.CaseClause) []string {
-		var out []string
-		for _, e := range cc.List {
-			if tv, ok := v.x.info.Types[e]; ok && tv.Type != nil {
-				if named, ok := types.Unalias(tv.Type).(*types.Named); ok {
-					out = append(out, kernel.TypeKey(named))
-				}
-			}
-		}
-		return out
-	}
-	if pinned {
-		for _, cc := range clauses {
-			for _, name := range names(cc) {
-				if name == v.assume.variant {
-					v.stmts(cc.Body, s, after)
-					return
-				}
-			}
-		}
-		if dflt != nil {
-			s.byDefault = true
-			v.stmts(dflt.Body, s, after)
-			return
-		}
-		s.fellThrough = true
-		k(s, ctlNext)
-		return
-	}
-	covered := make(map[string]bool)
-	for _, cc := range clauses {
-		for _, name := range names(cc) {
-			covered[name] = true
-		}
-	}
-	exhaustive := false
-	if subject != nil {
-		if tv, ok := v.x.info.Types[subject]; ok {
-			if sum := v.x.m.SumOf(tv.Type); sum != nil {
-				exhaustive = true
-				for _, variant := range sum.Variants {
-					if named, ok := types.Unalias(variant.Type()).(*types.Named); ok {
-						exhaustive = exhaustive && covered[kernel.TypeKey(named)]
-					}
-				}
-			}
-		}
-	}
-	all := append([]*ast.CaseClause(nil), clauses...)
-	if dflt != nil {
-		all = append(all, dflt)
-	}
-	implicit := dflt == nil && !exhaustive
-	for i, cc := range all {
-		last := i == len(all)-1 && !implicit
-		branch := s
-		if !last {
-			if !v.fork() {
-				continue
-			}
-			branch = s.clone()
-		}
-		disp, canon := v.x.exprs(cc.List)
-		if cc.List == nil {
-			disp, canon = "default", "default"
-		}
-		branch.predicate("when "+v.x.src(subject)+" is "+disp, "when-type "+canon)
-		v.stmts(cc.Body, branch, after)
-	}
-	if implicit {
-		k(s, ctlNext)
-	}
-}
-
 // loop explores zero iterations and one representative iteration.
-func (v *machine) loop(body *ast.BlockStmt, s *pstate, k cont) {
+func (v *machine) loop(st ast.Stmt, body *ast.BlockStmt, post ast.Stmt, s *pstate, k cont) {
+	var skip *pstate
 	if v.fork() {
-		skip := s.clone()
-		defer k(skip, ctlNext)
+		skip = s.clone()
 	}
 	var prior []string
 	ast.Inspect(body, func(n ast.Node) bool {
@@ -577,23 +587,27 @@ func (v *machine) loop(body *ast.BlockStmt, s *pstate, k cont) {
 	})
 	s.committed = union(s.committed, prior)
 	s.inLoop++
-	// Values assigned by the loop body are not known at the start of an arbitrary iteration.
-	ast.Inspect(body, func(n ast.Node) bool {
-		if a, ok := n.(*ast.AssignStmt); ok {
-			for _, l := range a.Lhs {
-				v.forget(l, s)
-			}
+	// What the loop changes is not known at the start of an arbitrary iteration.
+	drop := func(moved []types.Object, s *pstate) {
+		for _, o := range moved {
+			delete(s.env, o)
 		}
-		return true
-	})
+	}
+	drop(v.x.flow.EnterLoop(st, s.path), s)
 	v.stmts(body.List, s, func(next *pstate, c control) {
 		if c == ctlReturn {
 			k(next, c)
 			return
 		}
 		next.inLoop--
+		if post != nil {
+			drop(v.x.flow.Havoc(post, next.path), next)
+		}
 		k(next, ctlNext)
 	})
+	if skip != nil {
+		k(skip, ctlNext)
+	}
 }
 
 func (v *machine) forget(target ast.Expr, s *pstate) {
@@ -626,13 +640,27 @@ func (v *machine) assign(lhs, rhs []ast.Expr, tok token.Token, s *pstate, k cont
 			values[i] = v.valueOf(rhs[i], s)
 		}
 	}
-	for _, r := range rhs {
-		v.recordWrites(r, s)
+	v.follow(v.x.flow.Assign(lhs, rhs, tok, s.path), s, func(s *pstate) {
+		for i, l := range lhs {
+			v.bind(l, values[i], s)
+		}
+		k(s, ctlNext)
+	})
+}
+
+// follow continues on every path a statement leads to. The last one belongs to s itself.
+func (v *machine) follow(paths []*kernel.Path, s *pstate, next func(*pstate)) {
+	for i, p := range paths {
+		t := s
+		if i < len(paths)-1 {
+			if !v.fork() {
+				continue
+			}
+			t = s.clone()
+		}
+		t.path = p
+		next(t)
 	}
-	for i, l := range lhs {
-		v.bind(l, values[i], s)
-	}
-	k(s, ctlNext)
 }
 
 func (v *machine) bind(l ast.Expr, val value, s *pstate) {
@@ -642,33 +670,7 @@ func (v *machine) bind(l ast.Expr, val value, s *pstate) {
 		}
 		return
 	}
-	if v.isSubject(l) {
-		// The pinned state has been overwritten; later reads are no longer the assumed one.
-		s.subject = "written"
-	}
 	v.forget(l, s)
-}
-
-func (v *machine) recordWrites(root ast.Node, s *pstate) {
-	if v.assume == nil || v.assume.enum == nil {
-		return
-	}
-	ast.Inspect(root, func(n ast.Node) bool {
-		switch x := n.(type) {
-		case *ast.BinaryExpr:
-			if x.Op == token.EQL || x.Op == token.NEQ {
-				return false
-			}
-		case ast.Expr:
-			if tv, ok := v.x.info.Types[x]; ok && tv.Value != nil && tv.Type != nil {
-				if e := v.x.m.EnumOf(tv.Type); e != nil && e.Key == v.assume.enum.Key {
-					s.written = union(s.written, []string{tv.Value.ExactString()})
-					return false
-				}
-			}
-		}
-		return true
-	})
 }
 
 func (v *machine) ret(n *ast.ReturnStmt, s *pstate, k cont) {
@@ -677,7 +679,6 @@ func (v *machine) ret(n *ast.ReturnStmt, s *pstate, k cont) {
 	s.ret, s.retCanon = strings.TrimSpace("return "+disp), "return "+canon
 	s.errClass = "ok"
 	for _, r := range n.Results {
-		v.recordWrites(r, s)
 		// Returning a failure, directly or wrapped, is handling it.
 		ast.Inspect(r, func(x ast.Node) bool {
 			if id, ok := x.(*ast.Ident); ok {
@@ -694,6 +695,14 @@ func (v *machine) ret(n *ast.ReturnStmt, s *pstate, k cont) {
 		if last >= 0 && len(n.Results) == last+1 && kernel.IsError(sig.Results().At(last).Type()) {
 			s.errClass = v.classifyError(n.Results[last], s)
 		}
+	}
+	var failed kernel.Truth
+	switch s.written, failed = v.x.flow.Returned(n.Results, s.path); failed {
+	case kernel.Yes:
+		s.errClass = "error"
+	case kernel.No:
+		s.errClass = "nil"
+	case kernel.Undecided:
 	}
 	k(s, ctlReturn)
 }
@@ -722,15 +731,8 @@ func (v *machine) observe(val value, s *pstate) {
 	}
 }
 
-func (v *machine) isSubject(e ast.Expr) bool {
-	return v.assume != nil && v.assume.subject != "" && v.x.src(ast.Unparen(e)) == v.assume.subject
-}
-
 func (v *machine) valueOf(e ast.Expr, s *pstate) value {
 	e = ast.Unparen(e)
-	if v.isSubject(e) && s.subject != "written" {
-		return value{kind: valConst, val: v.assume.value}
-	}
 	if tv, ok := v.x.info.Types[e]; ok {
 		if tv.Value != nil {
 			return value{kind: valConst, val: tv.Value.ExactString()}
@@ -772,79 +774,22 @@ func (v *machine) valueOf(e ast.Expr, s *pstate) value {
 	return value{}
 }
 
-func (v *machine) equal(a, b value) ternary {
+func equal(a, b value) kernel.Truth {
 	if a.kind == valNil {
 		a, b = b, a
 	}
 	switch {
 	case b.kind == valNil && a.kind == valNil:
-		return yes
+		return kernel.Yes
 	case b.kind == valNil && a.kind == valError:
-		return truth(!a.failed)
+		return kernel.TruthOf(!a.failed)
 	case (a.kind == valConst || a.kind == valOutcome) && (b.kind == valConst || b.kind == valOutcome):
 		if a.val == "" || b.val == "" || a.field != "" || b.field != "" {
-			return undecided
+			return kernel.Undecided
 		}
-		return truth(a.val == b.val)
+		return kernel.TruthOf(a.val == b.val)
 	}
-	return undecided
-}
-
-func (v *machine) eval(e ast.Expr, s *pstate) ternary {
-	e = ast.Unparen(e)
-	if tv, ok := v.x.info.Types[e]; ok && tv.Value != nil && tv.Value.Kind() == constant.Bool {
-		return truth(constant.BoolVal(tv.Value))
-	}
-	switch x := e.(type) {
-	case *ast.UnaryExpr:
-		if x.Op == token.NOT {
-			return v.eval(x.X, s).not()
-		}
-	case *ast.BinaryExpr:
-		switch x.Op {
-		case token.LAND, token.LOR:
-			l, r := v.eval(x.X, s), v.eval(x.Y, s)
-			dominant := no
-			if x.Op == token.LOR {
-				dominant = yes
-			}
-			switch {
-			case l == dominant || r == dominant:
-				return dominant
-			case l == undecided || r == undecided:
-				return undecided
-			}
-			return dominant.not()
-		case token.EQL, token.NEQ:
-			a, b := v.valueOf(x.X, s), v.valueOf(x.Y, s)
-			v.observe(a, s)
-			v.observe(b, s)
-			t := v.equal(a, b)
-			if v.isSubject(x.X) || v.isSubject(x.Y) {
-				s.decided = true
-			}
-			if x.Op == token.NEQ {
-				return t.not()
-			}
-			return t
-		}
-		v.observe(v.valueOf(x.X, s), s)
-		v.observe(v.valueOf(x.Y, s), s)
-	case *ast.CallExpr:
-		for _, a := range x.Args {
-			v.observe(v.valueOf(a, s), s)
-		}
-		if v.x.m.Classify(v.x.info, x).Label == "errors.Is" && len(x.Args) == 2 {
-			if a := v.valueOf(x.Args[0], s); a.kind == valError && !a.failed {
-				return no
-			}
-		}
-	case *ast.Ident:
-		if val := v.valueOf(x, s); val.kind == valConst {
-			return truth(val.val == "true")
-		}
-	}
-	return undecided
+	return kernel.Undecided
 }
 
 // shape is the failure behaviour of one operation site.
@@ -1017,33 +962,52 @@ func (v *machine) operate(site *opSite, lhs []ast.Expr, s *pstate, k cont) {
 	sh := v.shapeOf(site)
 	for _, a := range site.call.Args {
 		v.observe(v.valueOf(a, s), s)
-		v.recordWrites(a, s)
 	}
+	exits := v.x.flow.Exits(site.call, s.path)
 	text := site.label + "(" + site.args + ")"
 	finish := func(s *pstate, fate string) {
-		v.results(site, sh, lhs, fate, s)
-		k(s, ctlNext)
+		var after []*kernel.Path
+		for _, e := range exits {
+			if sh.allows(e, fate, s.path) {
+				p := s.path.Clone()
+				v.x.flow.Return(lhs, site.call, e, p)
+				after = append(after, p)
+			}
+		}
+		v.follow(after, s, func(s *pstate) {
+			v.results(site, sh, lhs, fate, s)
+			k(s, ctlNext)
+		})
+	}
+
+	if v.assume != nil {
+		for _, fate := range sh.fates() {
+			if !v.fork() {
+				break
+			}
+			finish(s.clone(), fate)
+		}
+		finish(s, "")
+		return
 	}
 
 	if s.fault == nil {
-		if !v.nofault {
-			for _, fate := range sh.fates() {
-				if !v.fork() {
-					break
-				}
-				f := s.clone()
-				f.fault = &fault{site: site.n, id: strconv.Itoa(site.n), label: site.label, fate: fate, committed: append([]string(nil), f.committed...), undoneAt: len(f.undone)}
-				if v.leavesUnknown(site, sh, fate) {
-					f.fault.unknown = []string{site.label}
-				}
-				if site.cls.Kind == kernel.CallLogic {
-					sum := v.a.summaryOf(site.cls.Key)
-					f.committed = union(f.committed, sum.residue)
-					f.fault.committed = union(f.fault.committed, sum.residue)
-					f.fault.unknown = union(f.fault.unknown, sum.unknown)
-				}
-				finish(f, fate)
+		for _, fate := range sh.fates() {
+			if !v.fork() {
+				break
 			}
+			f := s.clone()
+			f.fault = &fault{site: site.n, id: strconv.Itoa(site.n), label: site.label, fate: fate, committed: append([]string(nil), f.committed...), undoneAt: len(f.undone)}
+			if v.leavesUnknown(site, sh, fate) {
+				f.fault.unknown = []string{site.label}
+			}
+			if site.cls.Kind == kernel.CallLogic {
+				sum := v.a.summaryOf(site.cls.Key)
+				f.committed = union(f.committed, sum.residue)
+				f.fault.committed = union(f.fault.committed, sum.residue)
+				f.fault.unknown = union(f.fault.unknown, sum.unknown)
+			}
+			finish(f, fate)
 		}
 		v.succeed(site, s)
 		finish(s, "")
@@ -1059,13 +1023,30 @@ func (v *machine) operate(site *opSite, lhs []ast.Expr, s *pstate, k cont) {
 		if v.leavesUnknown(site, sh, fateError) {
 			f.fault.unknown = union(f.fault.unknown, []string{site.label})
 		}
-		v.results(site, sh, lhs, fateError, f)
-		k(f, ctlNext)
+		finish(f, fateError)
 	}
 	s.trail = append(s.trail, text)
 	s.trailC = append(s.trailC, site.canon)
 	v.succeed(site, s)
 	finish(s, "")
+}
+
+// allows reports whether an exit of the operation can carry the given fate.
+func (sh shape) allows(e kernel.Exit, fate string, p *kernel.Path) bool {
+	if fate == fateError {
+		return e.Failed != kernel.No
+	}
+	if e.Failed == kernel.Yes || sh.outcome == nil {
+		return e.Failed != kernel.Yes
+	}
+	c := sh.outcome.Done
+	switch fate {
+	case fateRejected:
+		c = sh.outcome.Rejected
+	case fateUnknown:
+		c = sh.outcome.Unknown
+	}
+	return p.MayReturn(e, sh.outAt, sh.outcome, c)
 }
 
 // summaryOf computes what a logic callee leaves behind on success and on failure.

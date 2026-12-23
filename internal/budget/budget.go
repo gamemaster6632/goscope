@@ -29,18 +29,22 @@ func New(maxBytes int) *Writer {
 	}
 }
 
+// reserve is the space kept free for the truncation footer.
+func (w *Writer) reserve() int {
+	if w.maxBytes < 128 {
+		return 16
+	}
+	return 64
+}
+
 // Line appends a single line if within budget. Returns false once truncated.
 func (w *Writer) Line(s string) bool {
 	if w.truncated {
 		w.omitted++
 		return false
 	}
-	reserve := 64
-	if w.maxBytes < 128 {
-		reserve = 16
-	}
 	need := len(s) + 1
-	if w.buf.Len()+need > w.maxBytes-reserve {
+	if w.buf.Len()+need > w.maxBytes-w.reserve() {
 		w.truncated = true
 		w.omitted++
 		return false

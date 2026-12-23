@@ -1,6 +1,7 @@
 package view
 
 import (
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -87,16 +88,37 @@ func rowLine(r FailureRow) string {
 	return "  " + r.ID + " | " + r.Step + " | " + r.Action + " | " + list(r.Committed) + " | " + list(r.Unknown) + " | " + undo
 }
 
-// Render produces the budget-capped text projection of the selected functions.
+// When the budget is tight, lines get space in this order (see budget.Layout): a long ledger may not
+// push out what the reader has to know about the whole program.
+const (
+	rankHeader   = iota
+	rankSummary  // state matrices, and what takes one line to say about the whole selection
+	rankTrusted  // unknown effects, port contracts, aborts, and unverified leaves, one by one
+	rankVerified // pure leaves the kernel has checked, and remarks
+	rankFunc     // headings of functions and ledgers, kernel violations
+	rankFlagged  // flagged ledger rows
+	rankDetail
+)
+
+// chosen is the part of the program that the targets select.
+type chosen struct {
+	whole   bool // there are no targets
+	funcs   []FuncView
+	ids     map[string]bool // of funcs
+	unknown []Site
+}
+
+// Render produces the budget-capped text projection of the selected functions: the header, the state
+// matrices, and the assumptions, then the functions one by one.
 func Render(p *Program, targets []string, maxBytes int) string {
-	bw := budget.New(maxBytes)
-	var funcs []FuncView
-	ids := make(map[string]bool)
+	// However long the first sections are, they leave some space to the functions.
+	out := budget.NewLayout(maxBytes, 100, 90, 75, 50)
+	sel := chosen{whole: len(targets) == 0, funcs: nil, ids: make(map[string]bool), unknown: nil}
 	violations, rows, warnings := 0, 0, 0
 	for _, f := range p.Funcs {
 		if matches(targets, f.ID, f.Package) {
-			funcs = append(funcs, f)
-			ids[f.ID] = true
+			sel.funcs = append(sel.funcs, f)
+			sel.ids[f.ID] = true
 			violations += len(f.Violations)
 			rows += len(f.Failures)
 			for _, r := range f.Failures {
@@ -106,80 +128,101 @@ func Render(p *Program, targets []string, maxBytes int) string {
 			}
 		}
 	}
-	other := 0
 	for _, a := range p.Ledger.Aborts {
 		if strings.HasPrefix(a.Text, "kernel violation: ") {
-			other++
+			violations++
 		}
 	}
-	unknown := 0
 	for _, u := range p.Ledger.Unknown {
-		if ids[u.Func] {
-			unknown++
+		if sel.ids[u.Func] {
+			sel.unknown = append(sel.unknown, u)
 		}
 	}
 
-	bw.Linef("SEMANTIC_VIEW module=%s logic=%s pure=%s", p.Module, braces(p.Logic), braces(p.Pure))
-	bw.Linef("functions=%d/%d failure_rows=%d ledger_warnings=%d unknown_effects=%d kernel_violations=%d", len(funcs), len(p.Funcs), rows, warnings, unknown, violations+other)
+	out.Block("").Head(rankHeader, fmt.Sprintf("SEMANTIC_VIEW module=%s logic=%s pure=%s", p.Module, braces(p.Logic), braces(p.Pure)))
+	out.Block("").Head(rankHeader, fmt.Sprintf("functions=%d/%d failure_rows=%d ledger_warnings=%d unknown_effects=%d kernel_violations=%d", len(sel.funcs), len(p.Funcs), rows, warnings, len(sel.unknown), violations))
+	errs := out.Block("errors")
 	for _, e := range p.Errors {
-		bw.Linef("ERROR (view is unreliable): %s", e)
+		errs.Item(rankSummary, "ERROR (view is unreliable): "+e)
 	}
-
-	for _, f := range funcs {
-		head := "== " + f.ID + " @ " + f.Position
-		if !f.Governed {
-			head += " [ungoverned: not in logic_packages]"
-		}
-		if len(f.Violations) > 0 {
-			head += " [KERNEL FAIL " + strconv.Itoa(len(f.Violations)) + "]"
-		}
-		bw.Line(head)
-		bw.Line(f.Signature)
-		for _, d := range f.Directives {
-			if strings.HasPrefix(d, "transition ") || strings.HasPrefix(d, "undo ") {
-				bw.Line("directive: " + d)
-			}
-		}
-		bw.Line("effects: " + rowPair(f.InferredEffects, f.DeclaredEffects, f.HasEffects))
-		bw.Line("errors: " + rowPair(f.InferredErrors, f.DeclaredErrors, f.HasErrors))
-		bw.Line("choreography:")
-		for _, s := range f.Steps {
-			bw.Line(stepLine(s))
-		}
-		if len(f.Failures) == 0 {
-			bw.Line("partial-failure ledger: no fallible operations")
-		} else {
-			bw.Line("partial-failure ledger:")
-			bw.Line("  # | step | on failure | committed | unknown | undo")
-			for _, r := range f.Failures {
-				bw.Line(rowLine(r))
-			}
-		}
-		for _, v := range f.Violations {
-			bw.Linef("  violation L%d [%s] %s", v.Line, v.Rule, v.Msg)
-		}
-	}
-
 	for _, m := range p.Matrices {
-		if len(targets) > 0 && !slices.ContainsFunc(m.Events, func(e string) bool {
+		if sel.whole || slices.ContainsFunc(m.Events, func(e string) bool {
 			name, _, _ := strings.Cut(e, "(")
-			return ids[name]
+			return sel.ids[name]
 		}) {
-			continue
-		}
-		bw.Linef("== STATE_MATRIX %s (state x event -> next)", m.State)
-		events := make([]string, len(m.Events))
-		for i, e := range m.Events {
-			events[i] = e[strings.LastIndexByte(e[:len(e)-len(suffixOf(e))], '.')+1:]
-		}
-		bw.Line("  state | " + strings.Join(events, " | "))
-		for i, state := range m.States {
-			bw.Line("  " + state + " | " + strings.Join(m.Cells[i], " | "))
+			renderMatrix(out, m)
 		}
 	}
+	renderAssumptions(out, p, sel)
+	for _, f := range sel.funcs {
+		renderFunc(out, f)
+	}
+	return out.String()
+}
 
-	renderAssumptions(bw, p, targets, ids, unknown)
-	return bw.String()
+func renderMatrix(out *budget.Layout, m StateMatrix) {
+	b := out.Block("states")
+	b.Head(rankSummary, "== STATE_MATRIX "+m.State+" (state x event -> next)")
+	events := make([]string, len(m.Events))
+	for i, e := range m.Events {
+		events[i] = e[strings.LastIndexByte(e[:len(e)-len(suffixOf(e))], '.')+1:]
+	}
+	b.Head(rankSummary, "  state | "+strings.Join(events, " | "))
+	for i, state := range m.States {
+		b.Item(rankSummary, "  "+state+" | "+strings.Join(m.Cells[i], " | "))
+	}
+}
+
+func renderFunc(out *budget.Layout, f FuncView) {
+	head := "== " + f.ID + " @ " + f.Position
+	if !f.Governed {
+		head += " [ungoverned: not in logic_packages]"
+	}
+	if len(f.Violations) > 0 {
+		head += " [KERNEL FAIL " + strconv.Itoa(len(f.Violations)) + "]"
+	}
+	fn := out.Block("contract lines")
+	fn.Head(rankFunc, head)
+	fn.Item(rankDetail, f.Signature)
+	for _, d := range f.Directives {
+		if strings.HasPrefix(d, "transition ") || strings.HasPrefix(d, "undo ") {
+			fn.Item(rankDetail, "directive: "+d)
+		}
+	}
+	fn.Item(rankDetail, "effects: "+rowPair(f.InferredEffects, f.DeclaredEffects, f.HasEffects))
+	fn.Item(rankDetail, "errors: "+rowPair(f.InferredErrors, f.DeclaredErrors, f.HasErrors))
+
+	b := fn.Block("steps")
+	b.Head(rankDetail, "choreography:")
+	for _, s := range f.Steps {
+		b.Item(rankDetail, stepLine(s))
+	}
+
+	b = fn.Block("ledger rows")
+	rank := func(r FailureRow) int {
+		if len(r.Flags) > 0 {
+			return rankFlagged
+		}
+		return rankDetail
+	}
+	if len(f.Failures) == 0 {
+		b.Head(rankFunc, "partial-failure ledger: no fallible operations")
+	} else {
+		first := rankDetail
+		for _, r := range f.Failures {
+			first = min(first, rank(r))
+		}
+		b.Head(rankFunc, "partial-failure ledger:")
+		b.Head(first, "  # | step | on failure | committed | unknown | undo")
+	}
+	for _, r := range f.Failures {
+		b.Item(rank(r), rowLine(r))
+	}
+
+	b = fn.Block("violations")
+	for _, v := range f.Violations {
+		b.Item(rankFunc, fmt.Sprintf("  violation L%d [%s] %s", v.Line, v.Rule, v.Msg))
+	}
 }
 
 // suffixOf returns the "(Variant)" tail of an event name.
@@ -190,14 +233,15 @@ func suffixOf(event string) string {
 	return ""
 }
 
-func renderAssumptions(bw *budget.Writer, p *Program, targets []string, ids map[string]bool, unknown int) {
-	bw.Line("== ASSUMPTIONS")
-	bw.Linef("unknown_effects=%d", unknown)
-	for _, u := range p.Ledger.Unknown {
-		if ids[u.Func] {
-			bw.Linef("  ? %s L%d %s", u.Func, u.Line, u.Text)
-		}
+func renderAssumptions(out *budget.Layout, p *Program, sel chosen) {
+	all := out.Block("unknown effects")
+	all.Head(rankSummary, "== ASSUMPTIONS")
+	all.Head(rankSummary, "unknown_effects="+strconv.Itoa(len(sel.unknown)))
+	for _, u := range sel.unknown {
+		all.Item(rankTrusted, fmt.Sprintf("  ? %s L%d %s", u.Func, u.Line, u.Text))
 	}
+
+	b := all.Block("port contracts")
 	for _, pa := range p.Ledger.Ports {
 		source := "declared"
 		if !pa.Declared {
@@ -207,37 +251,51 @@ func renderAssumptions(bw *budget.Writer, p *Program, targets []string, ids map[
 		if pa.Compensates != "" {
 			line += " compensates=" + pa.Compensates
 		}
-		bw.Line(line + " [" + source + "]")
+		rank := rankVerified // of no concern to the selected functions
+		if slices.ContainsFunc(sel.funcs, func(f FuncView) bool { return slices.Contains(f.InferredEffects, pa.Label) }) {
+			rank = rankTrusted
+		}
+		b.Item(rank, line+" ["+source+"]")
 	}
+
+	b = all.Block("aborts")
 	aborts := 0
 	for _, a := range p.Ledger.Aborts {
-		if ids[a.Func] || strings.HasPrefix(a.Text, "kernel violation: ") {
-			bw.Linef("abort/violation %s L%d %s", a.Func, a.Line, a.Text)
+		if sel.ids[a.Func] || strings.HasPrefix(a.Text, "kernel violation: ") {
+			b.Item(rankTrusted, fmt.Sprintf("abort/violation %s L%d %s", a.Func, a.Line, a.Text))
 			aborts++
 		}
 	}
 	if aborts == 0 {
-		bw.Line("implicit_aborts=0")
+		b.Head(rankSummary, "implicit_aborts=0")
 	}
-	bw.Line("elided pure leaves:")
+
+	b = all.Block("pure leaves")
+	b.Head(rankSummary, "elided pure leaves:")
 	for _, l := range p.Leaves {
-		used := slices.ContainsFunc(l.UsedBy, func(id string) bool { return ids[id] })
-		if !used && len(targets) > 0 {
+		used := slices.ContainsFunc(l.UsedBy, func(id string) bool { return sel.ids[id] })
+		if !used && !sel.whole {
 			continue
 		}
-		tag := ""
+		rank, tag := rankVerified, ""
 		if l.Role != "pure" {
-			tag = " [NOT in a pure package: unverified]"
+			rank, tag = rankTrusted, " [NOT in a pure package: unverified]"
 		}
-		bw.Linef("  %s #%s lines=%d branches=%d%s", l.ID, l.Short(), l.Lines, l.Branches, tag)
+		b.Item(rank, fmt.Sprintf("  %s #%s lines=%d branches=%d%s", l.ID, l.Short(), l.Lines, l.Branches, tag))
 	}
+
+	b = all.Block("remarks")
 	if len(p.Ledger.Intrinsics) > 0 {
-		bw.Line("stdlib assumed pure: " + strings.Join(p.Ledger.Intrinsics, ", "))
+		b.Item(rankVerified, "stdlib assumed pure: "+strings.Join(p.Ledger.Intrinsics, ", "))
 	}
 	if len(p.Ledger.Immutable) > 0 {
-		bw.Line("assumed immutable: " + strings.Join(p.Ledger.Immutable, ", "))
+		b.Item(rankSummary, "assumed immutable: "+strings.Join(p.Ledger.Immutable, ", "))
 	}
 	for _, n := range p.Ledger.Notes {
-		bw.Line("note: " + n)
+		rank := rankVerified
+		if strings.HasSuffix(n, pathLimit) {
+			rank = rankSummary
+		}
+		b.Item(rank, "note: "+n)
 	}
 }

@@ -67,3 +67,17 @@ Below are every genuine bug, friction point, and win encountered during actual d
 - Real floating-point DSP (`math.Pow`, `math.Cos`, `math.Sin`, `math.Log10`, `math.Abs`, `math.Tanh`, 64-bit LCG TPDF dither) in `pure_packages` passed `goscope check` on the very first run with zero false positives.
 - Wrapping `[]EndpointSummary` in an opaque `//goscope:immutable` `domain.EndpointList` kept the logic kernel completely slice-free and showed up cleanly in `ASSUMPTIONS`.
 - **Minor ergonomic note**: `struct-missing-field` in production `cmd/` code makes constructing initial zero-state nested structs (`domain.Session`) verbose unless you provide `domain.NewIdleSession(...)` constructors — actually a healthy Go pattern, worth noting as a best practice in docs.
+
+---
+
+## Status in v0.6
+
+Measured with both versions on this example as committed (v0.5 prints 81 rows for `Optimize` here, not the 66 noted above).
+
+| Finding | v0.5 | v0.6 |
+| :-- | :-- | :-- |
+| 1. State written by a pure leaf, directive narrowed to `Idle -> Audited` | `StateRolledBack \| same`, no finding | `StateRolledBack \| StateAudited`; `goscope check` reports `Audit accepts undeclared source state StateRolledBack and moves it to StateAudited` |
+| 2. Repeated guards in `Optimize` | 81 ledger rows, 6 of them a false `NONE(AudioSettings.Apply)` | 31 rows, none false |
+| 3. `-budget 20000` | matrix and assumptions missing, 97 lines omitted | the whole view fits (14,167 bytes instead of 26,800) |
+| 3. `-budget 4000` | matrix and assumptions missing | matrix and assumptions complete, cuts in the ledgers counted in place |
+| 4. Multi-source transitions | undocumented | described in the README |

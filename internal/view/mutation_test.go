@@ -32,11 +32,12 @@ type mutant struct {
 	want []string
 }
 
-// copyShop copies the fixture, normalizing line endings so edits match on every checkout.
-func copyShop(t *testing.T) string {
+func copyShop(t *testing.T) string { return copyTree(t, filepath.Join("testdata", "shop")) }
+
+// copyTree copies a module, normalizing line endings so edits match on every checkout.
+func copyTree(t *testing.T, src string) string {
 	t.Helper()
 	dst := t.TempDir()
-	src := filepath.Join("testdata", "shop")
 	err := filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err

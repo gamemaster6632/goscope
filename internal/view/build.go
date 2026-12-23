@@ -28,6 +28,9 @@ type Options struct {
 	ExtraPure  []string
 }
 
+// pathLimit ends the note about a function with too many paths to explore.
+const pathLimit = "path limit reached; the failure ledger is incomplete (unknown)"
+
 // Build folds a loaded workspace into the Semantic IR.
 func Build(ws *loader.Workspace, cfg config.Config, opts Options) (*Program, error) {
 	full, err := kernel.Complete(ws)
@@ -76,7 +79,7 @@ func Build(ws *loader.Workspace, cfg config.Config, opts Options) (*Program, err
 		fv, truncated := buildFunc(a, x, leaves)
 		fv.Governed = governed(cfg.LogicPackages, f.Rel)
 		if truncated {
-			prog.Ledger.Notes = append(prog.Ledger.Notes, f.ID()+": path limit reached; the failure ledger is incomplete (unknown)")
+			prog.Ledger.Notes = append(prog.Ledger.Notes, f.ID()+": "+pathLimit)
 		}
 		for _, d := range byFunc[f.ID()] {
 			fv.Violations = append(fv.Violations, violation(fv.Steps, d))

@@ -83,7 +83,7 @@ Entries are module-relative package directories (subpackages included). A port k
 | :--- | :--- |
 | `logic-kernel` | Value-only code: no pointers, slices, maps, channels, closures, `defer`/`go`/`select`/`goto`/`panic`, `any`, uninitialized `var`, partial struct literals, mutable globals, recursion, or unbounded loops; `switch` on enums and sealed interfaces is exhaustive |
 | `logic-fgcbv` | At most one effectful or fallible call per statement, never nested in an expression, condition, return, literal, or argument |
-| `logic-effect-row` | No unclassified calls or dynamic dispatch outside declared ports; inferred effects, errors, undos, and state writes stay within the directives |
+| `logic-effect-row` | No unclassified calls or dynamic dispatch outside declared ports; inferred effects, errors, undos, and state transitions, including those that pure helpers make, stay within the directives |
 | `pure-leaf` | Packages in `pure_packages` perform no port calls or I/O, touch no globals, and never mutate caller-visible state |
 
 Ports and `context.Context` may only be parameters or method receivers, never stored in data. A slice may be wrapped in an opaque type marked `//goscope:immutable`, which the view reports as an assumption. Optional directives on a logic function:
@@ -95,10 +95,36 @@ Ports and `context.Context` may only be parameters or method receivers, never st
 //goscope:undo Stock.Release
 ```
 
+`//goscope:transition` takes lists on both sides, and a function may carry several of them. `//goscope:transition Idle, RolledBack -> Audited` allows the move to `StateAudited` from either state; a name may be any suffix that only one constant of the state type has. The gate enters the function once in every state and follows the value to its returns and port calls, also through pure helpers. It reports
+
+- a move to a state that no directive allows for its source,
+- a source state that the function accepts and moves although no directive lists it, and
+- a next state that it cannot determine, for example one computed by arithmetic or read from a slice, because the directive is then unverified.
+
+Returning an error rejects a state, and handing it on unchanged is not a move.
+
 ## Semantic View
 
-`goscope view` folds the typed AST (not SSA) into a deterministic IR and prints, per function, the ordered effects with verbatim guards and a ledger of what is committed, unknown, and compensable if each step fails (flagging hazards inline as `!UNCHECKED`, `!SWALLOWED`, `!CONTINUES(...)`, and `!UNDO-WHILE-UNKNOWN`, summarized as `ledger_warnings=N`); then state×event matrices with `UNHANDLED` cells, and the assumptions relied on (unclassified calls, port contracts, possible aborts, elided pure leaves with content hashes). Output is capped by `-budget` and says when it omits lines.
+`goscope view` folds the typed AST (not SSA) into a deterministic IR and prints state×event matrices, then the assumptions relied on (unclassified calls, port contracts, possible aborts, elided pure leaves with content hashes), then, per function, the ordered effects with verbatim guards and a ledger of what is committed, unknown, and compensable if each step fails. Hazards are flagged inline as `!UNCHECKED`, `!SWALLOWED`, `!CONTINUES(...)`, and `!UNDO-WHILE-UNKNOWN`, and summarized as `ledger_warnings=N`.
+
+**Paths.** The ledger lists only paths whose guards agree. A pure condition keeps its truth value until a variable it mentions is reassigned, so no row takes `if p.Audio` before a failure and skips the same test during the rollback. Negation, `==` and `!=`, `&&` and `||`, and Boolean locals such as `needed := p.Audio && p.Admin` are followed. Apart from that, conditions are compared as written and not solved: `n > 5` does not rule out `n < 3`.
+
+**States.** A matrix cell says what the code does when the function is entered in that state, no matter which function writes the next one. A call to a pure helper is summarized by the states it can write, by whether it hands on the one it was given, and by whether that can be determined at all.
+
+| Cell | Meaning |
+| :--- | :--- |
+| `StateA` | the function sets this state |
+| `same` | it hands on the state it received |
+| `unknown` | the next state cannot be determined, or a port chooses it |
+| `reject`, `reject(StateA)` | every path returns an error; in the second form, `StateA` was passed to a port before that |
+| `UNHANDLED`, `UNHANDLED(StateA)` | no guard looks at the state, or no `case` takes it |
+| `StateA (declared)` | the code does not show a next state; the directive names `StateA` |
+| `same (declared StateA)`, `unknown (declared StateA)` | the code does not bear out its directive |
+
+Alternatives are joined by `|`, and `(default)` marks a state that a `default` clause takes. A directive never replaces what the code does.
+
+**Budget.** Output is capped by `-budget`. If it does not fit, space goes first to the header, the matrices, and the findings that take one line, then to unknown effects and port contracts, then to the other assumptions, and only then to the functions: their headings, flagged ledger rows, and last everything else. A section that is cut ends with a count such as `... +24 ledger rows omitted`.
 
 `goscope view-diff` compares two IRs built over the union of both sides' scopes. `EMPTY` means the IRs are equal. That is not a proof of behavioural equivalence, and a structural refactoring is reported even when it preserves behaviour.
 
-Limits of the model: the ledger assumes one failing operation per path (an undo may also fail), runs loops zero or one time, assumes port parameters are non-nil, and does not reason about guard predicates, concurrency, or crashes between steps.
+Limits of the model: the ledger assumes one failing operation per path (an undo may also fail), runs loops zero or one time, and assumes port parameters are non-nil. Neither it nor the matrices cover values outside the declared constants of an enum, concurrency, or crashes between steps. A state kept in a slice, a map, or behind a pointer is `unknown`.

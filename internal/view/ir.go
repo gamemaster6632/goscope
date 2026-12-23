@@ -3,7 +3,7 @@
 package view
 
 // IRVersion changes whenever canonical forms change; snapshots of other versions are not comparable.
-const IRVersion = 1
+const IRVersion = 2
 
 // Program is the Semantic IR of every logic and pure package of one module snapshot.
 //
