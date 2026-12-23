@@ -1,6 +1,6 @@
 # goscope
 
-Context-compressed Go impact slicer, Modded-Go consistency gatekeeper, `gopls` refactor bridge, and stdio MCP server.
+Context-compressed Go impact slicer, Modded-Go consistency gatekeeper, fail-closed logic kernel with a semantic projection viewer, `gopls` refactor bridge, and stdio MCP server.
 
 Designed so AI agents never drown in raw `grep` / LSP dumps and cannot bypass real invariants via silent struct drift, ignored errors, hidden global state, layer violations, or empty smoke tests.
 
@@ -19,10 +19,12 @@ go install ./cmd/goscope
 | `goscope impact [-depth 2] [-slices 2] <target>` | Type-resolved blast radius: affected pkgs/tests first, interface relations, usage-clustered refs, representative slices, multi-hop callers |
 | `goscope diff-impact [-base HEAD]` | Maps staged, unstaged, untracked, and deleted Go files to modified declarations + `VERIFY_PKGS` / `VERIFY_TESTS` |
 | `goscope check [-changed] [-base ref] [pkgs...]` | Mandatory compiler & config checks + Modded-Go consistency gates (`-changed` scopes to git-touched files for existing repos) |
+| `goscope view [-budget 4000] [-json] [target/pkgs...]` | Semantic projection of logic code: effect choreography, partial-failure ledger, state×event matrix, assumption ledger (`-json` writes a baseline snapshot) |
+| `goscope view-diff [-base HEAD] [-baseline ir.json] [-exit-code] [target/pkgs...]` | Structural semantic diff against a git ref or snapshot; renames, formatting, and comments produce `EMPTY` |
 | `goscope rename [-dry] <target> <newName>` | Deterministic multi-file semantic rename via `gopls` with compact summary output (MCP defaults to `dry_run=true`) |
 | `goscope build [go build args...]` | Runs `goscope check` across the module and physically blocks `go build` on any violation |
 | `goscope toolexec <tool> [args...]` | Compiler hook for `go build -toolexec="goscope toolexec" ./...` |
-| `goscope mcp [-dir .]` | Stdio MCP server with workspace snapshot caching (`goscope_api`, `goscope_slice`, `goscope_impact`, `goscope_diff_impact`, `goscope_check`, `goscope_rename`) |
+| `goscope mcp [-dir .]` | Stdio MCP server with workspace snapshot caching (`goscope_api`, `goscope_slice`, `goscope_impact`, `goscope_diff_impact`, `goscope_check`, `goscope_rename`, `goscope_view`, `goscope_view_diff`) |
 
 ## Modded-Go Consistency Rules (`goscope check`)
 
@@ -57,3 +59,46 @@ Generated files (`// Code generated ... DO NOT EDIT.`) are automatically skipped
   }
 }
 ```
+
+## Logic Kernel
+
+`goscope check` additionally judges the packages listed in `logic_packages` and `pure_packages`. The judgement is a positive allow-list over the typed AST and fails closed: a construct, type, import, or call it does not recognize is a finding with a rewrite hint. These rules cannot be disabled or suppressed, and generated files are not skipped.
+
+```json
+{
+  "logic_packages": ["internal/order"],
+  "pure_packages": ["internal/pricing"],
+  "ports": {
+    "Stock.Reserve": {"kind": "write", "outcome": "error"},
+    "Stock.Release": {"kind": "undo", "compensates": "Stock.Reserve", "idempotent": true},
+    "Pay.Charge": {"kind": "external", "outcome": "three_valued"},
+    "Orders.Save": {"kind": "write"}
+  }
+}
+```
+
+Entries are module-relative package directories (subpackages included). A port key is `Interface.Method`, or `pkg/dir.Interface.Method` when the name is ambiguous. `kind` is `read`, `write`, `external`, or `undo` (which requires `compensates`); `outcome` is `three_valued` or `error`. An interface is a port if a `ports` key names it or it carries `//goscope:port`. A port operation without a contract is listed as `ASSUMED kind=external`.
+
+| Rule ID | Requirement |
+| :--- | :--- |
+| `logic-kernel` | Value-only code: no pointers, slices, maps, channels, closures, `defer`/`go`/`select`/`goto`/`panic`, `any`, uninitialized `var`, partial struct literals, mutable globals, recursion, or unbounded loops; `switch` on enums and sealed interfaces is exhaustive |
+| `logic-fgcbv` | At most one effectful or fallible call per statement, never nested in an expression, condition, return, literal, or argument |
+| `logic-effect-row` | No unclassified calls or dynamic dispatch outside declared ports; inferred effects, errors, undos, and state writes stay within the directives |
+| `pure-leaf` | Packages in `pure_packages` perform no port calls or I/O, touch no globals, and never mutate caller-visible state |
+
+Ports and `context.Context` may only be parameters or method receivers, never stored in data. A slice may be wrapped in an opaque type marked `//goscope:immutable`, which the view reports as an assumption. Optional directives on a logic function:
+
+```go
+//goscope:effects Stock.Reserve, Pay.Charge
+//goscope:errors ErrDeclined, Stock.Reserve, new
+//goscope:transition Draft -> Placed
+//goscope:undo Stock.Release
+```
+
+## Semantic View
+
+`goscope view` folds the typed AST (not SSA) into a deterministic IR and prints, per function, the ordered effects with verbatim guards and a ledger of what is committed, unknown, and compensable if each step fails; then state×event matrices with `UNHANDLED` cells, and the assumptions relied on (unclassified calls, port contracts, possible aborts, elided pure leaves with content hashes). Output is capped by `-budget` and says when it omits lines.
+
+`goscope view-diff` compares two IRs built over the union of both sides' scopes. `EMPTY` means the IRs are equal. That is not a proof of behavioural equivalence, and a structural refactoring is reported even when it preserves behaviour.
+
+Limits of the model: the ledger assumes one failing operation per path (an undo may also fail), runs loops zero or one time, assumes port parameters are non-nil, and does not reason about guard predicates, concurrency, or crashes between steps.

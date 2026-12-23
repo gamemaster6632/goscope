@@ -126,7 +126,7 @@ func runSaltedToolVersion(toolPath string, toolArgs []string) int {
 		fmt.Fprintf(os.Stderr, "goscope toolexec: %s -V=full: %v\n", toolPath, err)
 		return 1
 	}
-	salt := "goscope-v0.4"
+	salt := "goscope-v0.5"
 	if modDir, _ := findModuleRoot("."); modDir != "" {
 		if raw, err := os.ReadFile(filepath.Join(modDir, config.FileName)); err == nil {
 			sum := sha256.Sum256(raw)

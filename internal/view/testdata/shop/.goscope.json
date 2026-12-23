@@ -1,0 +1,10 @@
+{
+  "logic_packages": ["internal/order"],
+  "pure_packages": ["internal/pricing"],
+  "ports": {
+    "Stock.Reserve": {"kind": "write", "outcome": "error"},
+    "Stock.Release": {"kind": "undo", "compensates": "Stock.Reserve", "idempotent": true},
+    "Pay.Charge": {"kind": "external", "outcome": "three_valued"},
+    "Orders.Save": {"kind": "write"}
+  }
+}

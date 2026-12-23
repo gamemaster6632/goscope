@@ -15,6 +15,7 @@ import (
 	"github.com/local/goscope/internal/refactor"
 	"github.com/local/goscope/internal/slice"
 	"github.com/local/goscope/internal/toolexec"
+	"github.com/local/goscope/internal/view"
 )
 
 func main() {
@@ -38,6 +39,10 @@ func main() {
 		code = runDiffImpact(args)
 	case "check":
 		code = runCheck(args)
+	case "view":
+		code = runView(args)
+	case "view-diff":
+		code = runViewDiff(args)
 	case "rename":
 		code = runRename(args)
 	case "build":
@@ -239,6 +244,101 @@ func runCheck(args []string) int {
 	return 0
 }
 
+// loadForView loads production packages of the whole module; targets only select what is shown.
+func loadForView(dir string) (*loader.Workspace, error) {
+	return loader.Load(loader.Options{
+		Dir:          dir,
+		Patterns:     []string{"./..."},
+		IncludeTests: false,
+	})
+}
+
+func runView(args []string) int {
+	fs := flag.NewFlagSet("view", flag.ExitOnError)
+	dir := fs.String("dir", "", "workspace directory")
+	maxBytes := fs.Int("budget", budget.DefaultMaxBytes, "max output bytes")
+	asJSON := fs.Bool("json", false, "emit the full Semantic IR snapshot (usable with view-diff -baseline)")
+	_ = fs.Parse(args) //goscope:ignore-err: ExitOnError handles parse errors
+
+	ws, err := loadForView(*dir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "view error: %v\n", err)
+		return 1
+	}
+	targets := view.NormalizeTargets(fs.Args())
+	prog, err := view.View(ws, targets)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "view error: %v\n", err)
+		return 1
+	}
+	if *asJSON {
+		raw, err := prog.Encode()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "view error: %v\n", err)
+			return 1
+		}
+		fmt.Println(string(raw))
+	} else {
+		fmt.Print(view.Render(prog, targets, *maxBytes))
+	}
+	if len(prog.Errors) > 0 {
+		return 1
+	}
+	return 0
+}
+
+func runViewDiff(args []string) int {
+	fs := flag.NewFlagSet("view-diff", flag.ExitOnError)
+	dir := fs.String("dir", "", "workspace directory")
+	base := fs.String("base", "HEAD", "git base ref")
+	baseline := fs.String("baseline", "", "IR snapshot from `view -json` to compare against instead of a git ref")
+	maxBytes := fs.Int("budget", budget.DefaultMaxBytes, "max output bytes")
+	exitCode := fs.Bool("exit-code", false, "exit 1 when the semantic diff is not empty")
+	_ = fs.Parse(args) //goscope:ignore-err: ExitOnError handles parse errors
+
+	ws, err := loadForView(*dir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "view-diff error: %v\n", err)
+		return 1
+	}
+	targets := view.NormalizeTargets(fs.Args())
+	name := *base
+	var rep view.Report
+	if *baseline != "" {
+		name = *baseline
+		rep, err = compareSnapshot(ws, *baseline, targets)
+	} else {
+		var cmp view.Comparison
+		cmp, err = view.CompareRef(ws, *base, targets)
+		rep = cmp.Report
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "view-diff error: %v\n", err)
+		return 1
+	}
+	fmt.Print(view.FormatDiff(rep, name, targets, *maxBytes))
+	if *exitCode && !rep.Empty() {
+		return 1
+	}
+	return 0
+}
+
+func compareSnapshot(ws *loader.Workspace, path string, targets []string) (view.Report, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return view.Report{}, err
+	}
+	old, err := view.Decode(raw)
+	if err != nil {
+		return view.Report{}, err
+	}
+	now, err := view.View(ws, targets)
+	if err != nil {
+		return view.Report{}, err
+	}
+	return view.Diff(old, now)
+}
+
 func runRename(args []string) int {
 	fs := flag.NewFlagSet("rename", flag.ExitOnError)
 	dir := fs.String("dir", "", "workspace directory")
@@ -298,6 +398,8 @@ Usage:
   goscope impact      [-dir .] [-depth 2] [-slices 2] [-budget 4000] <target>
   goscope diff-impact [-dir .] [-base ref] [-budget 4000]
   goscope check       [-dir .] [-changed] [-base ref] [-disable rules] [-budget 4000] [pkgs...]
+  goscope view        [-dir .] [-budget 4000] [-json] [target/pkgs...]
+  goscope view-diff   [-dir .] [-base HEAD] [-baseline ir.json] [-exit-code] [-budget 4000] [pkgs...]
   goscope rename      [-dir .] [-dry] <target> <newName>
   goscope build       [go build args...]
   goscope toolexec    <tool> [args...]   (for: go build -toolexec="goscope toolexec" ./...)

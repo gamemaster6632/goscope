@@ -20,6 +20,7 @@ type Options struct {
 	Dir          string
 	Patterns     []string
 	IncludeTests bool
+	Env          []string // extra environment entries for the go command
 }
 
 // Workspace holds type-checked Go packages and shared source lookup caches.
@@ -63,7 +64,7 @@ func Load(opts Options) (*Workspace, error) {
 			packages.NeedTypesSizes |
 			packages.NeedModule,
 		Dir:   absDir,
-		Env:   ensureGoInEnv(os.Environ()),
+		Env:   append(ensureGoInEnv(os.Environ()), opts.Env...),
 		Fset:  fset,
 		Tests: opts.IncludeTests,
 	}

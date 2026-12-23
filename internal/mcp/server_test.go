@@ -38,8 +38,8 @@ func TestMCPInitializeListAndCall(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[1]), &listResp); err != nil {
 		t.Fatalf("unmarshal tools/list: %v", err)
 	}
-	if len(listResp.Result.Tools) != 6 {
-		t.Errorf("expected 6 MCP tools, got %d", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 8 {
+		t.Errorf("expected 8 MCP tools, got %d", len(listResp.Result.Tools))
 	}
 
 	var callResp struct {

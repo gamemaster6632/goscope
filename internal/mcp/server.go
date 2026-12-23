@@ -22,6 +22,7 @@ import (
 	"github.com/local/goscope/internal/outline"
 	"github.com/local/goscope/internal/refactor"
 	"github.com/local/goscope/internal/slice"
+	"github.com/local/goscope/internal/view"
 )
 
 const (
@@ -237,7 +238,7 @@ func handleRequest(req rpcRequest, defaultDir string, cache *workspaceCache) rpc
 				},
 				"serverInfo": map[string]any{
 					"name":    "goscope",
-					"version": "0.2.0",
+					"version": "0.5.0",
 				},
 				"instructions": "Use goscope_* tools instead of reading whole Go files or raw grep dumps. Every tool returns type-checked, budget-capped, compressed summaries. goscope_rename defaults to dry_run=true; pass dry_run=false only after confirming the resolved symbol.",
 			},
@@ -360,6 +361,31 @@ func toolDefinitions() []toolDef {
 					"changed":   map[string]any{"type": "boolean", "description": "Only report findings on git-changed/untracked Go files (for gradual adoption on large repos)"},
 					"base":      map[string]any{"type": "string", "description": "Git base ref for changed-only mode (implies changed=true)"},
 					"disable":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional non-mandatory rule IDs to disable"},
+					"max_bytes": map[string]any{"type": "integer", "description": "Output byte budget (default 4000)"},
+				},
+			},
+		},
+		{
+			Name:        "goscope_view",
+			Description: "Semantic projection of logic_packages: ordered effect choreography, partial-failure ledger (committed / unknown / undo per failing step), State x Event matrix, and assumption ledger.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"dir":       map[string]any{"type": "string", "description": "Workspace directory (optional)"},
+					"targets":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Packages or functions to show (default: all logic packages)"},
+					"max_bytes": map[string]any{"type": "integer", "description": "Output byte budget (default 4000)"},
+				},
+			},
+		},
+		{
+			Name:        "goscope_view_diff",
+			Description: "Structural semantic diff of logic/pure packages against a git ref. EMPTY means only local names, comments, or layout changed.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"dir":       map[string]any{"type": "string", "description": "Workspace directory (optional)"},
+					"base":      map[string]any{"type": "string", "description": "Git base ref (default HEAD)"},
+					"packages":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Packages or functions to show (default: all)"},
 					"max_bytes": map[string]any{"type": "integer", "description": "Output byte budget (default 4000)"},
 				},
 			},
@@ -556,6 +582,63 @@ func dispatchTool(name string, rawArgs json.RawMessage, defaultDir string, cache
 			maxB = budget.DefaultMaxBytes
 		}
 		return guard.Format(res, maxB), false
+
+	case "goscope_view":
+		var a struct {
+			Dir      string   `json:"dir"`
+			Targets  []string `json:"targets"`
+			MaxBytes int      `json:"max_bytes"`
+		}
+		if len(rawArgs) > 0 {
+			if err := json.Unmarshal(rawArgs, &a); err != nil {
+				return "invalid args: " + err.Error(), true
+			}
+		}
+		ws, err := cache.load(loader.Options{
+			Dir:          resolveDir(a.Dir),
+			Patterns:     []string{"./..."},
+			IncludeTests: false,
+		})
+		if err != nil {
+			return err.Error(), true
+		}
+		targets := view.NormalizeTargets(a.Targets)
+		prog, err := view.View(ws, targets)
+		if err != nil {
+			return err.Error(), true
+		}
+		return view.Render(prog, targets, a.MaxBytes), false
+
+	case "goscope_view_diff":
+		var a struct {
+			Dir      string   `json:"dir"`
+			Base     string   `json:"base"`
+			Packages []string `json:"packages"`
+			MaxBytes int      `json:"max_bytes"`
+		}
+		if len(rawArgs) > 0 {
+			if err := json.Unmarshal(rawArgs, &a); err != nil {
+				return "invalid args: " + err.Error(), true
+			}
+		}
+		ws, err := cache.load(loader.Options{
+			Dir:          resolveDir(a.Dir),
+			Patterns:     []string{"./..."},
+			IncludeTests: false,
+		})
+		if err != nil {
+			return err.Error(), true
+		}
+		base := a.Base
+		if base == "" {
+			base = "HEAD"
+		}
+		targets := view.NormalizeTargets(a.Packages)
+		cmp, err := view.CompareRef(ws, base, targets)
+		if err != nil {
+			return err.Error(), true
+		}
+		return view.FormatDiff(cmp.Report, base, targets, a.MaxBytes), false
 
 	case "goscope_rename":
 		var a struct {

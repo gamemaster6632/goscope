@@ -7,6 +7,7 @@ import (
 
 	"github.com/local/goscope/internal/budget"
 	"github.com/local/goscope/internal/config"
+	"github.com/local/goscope/internal/kernel"
 	"github.com/local/goscope/internal/loader"
 )
 
@@ -26,6 +27,10 @@ const (
 	RuleUncheckedGoroutine RuleID = "unchecked-goroutine"
 	RuleParamMutation      RuleID = "param-mutation"
 	RuleDepBoundary        RuleID = "dep-boundary"
+	RuleLogicKernel        RuleID = kernel.RuleKernel
+	RuleLogicFGCBV         RuleID = kernel.RuleFGCBV
+	RuleLogicEffectRow     RuleID = kernel.RuleEffectRow
+	RulePureLeaf           RuleID = kernel.RulePure
 )
 
 // Finding is a single deduplicated violation.
@@ -185,6 +190,10 @@ func Run(ws *loader.Workspace, opts Options) Result {
 		}
 	}
 
+	if cfgErr == nil {
+		checkKernel(ws, cfg, add)
+	}
+
 	// Never allow an empty-scope selection (0 Go files checked) to produce PASS.
 	if len(fileSet) == 0 && len(findings) == 0 {
 		add(Finding{
@@ -269,8 +278,16 @@ func Format(res Result, maxBytes int) string {
 	return bw.String()
 }
 
+// Kernel rules are opted into per package in .goscope.json; once opted in they cannot be waived.
 func isMandatoryRule(r RuleID) bool {
-	return r == RuleCompileError || r == RuleConfigError
+	switch r {
+	case RuleCompileError, RuleConfigError, RuleLogicKernel, RuleLogicFGCBV, RuleLogicEffectRow, RulePureLeaf:
+		return true
+	case RuleStructMissingField, RuleErrIgnored, RuleTypedNilIface, RuleSwitchExhaustive, RuleEmptyTest,
+		RuleNoInitFunc, RuleNoMutableGlobal, RuleUncheckedGoroutine, RuleParamMutation, RuleDepBoundary:
+		return false
+	}
+	return false
 }
 
 func rulePriority(r RuleID) int {
@@ -299,6 +316,14 @@ func rulePriority(r RuleID) int {
 		return 11
 	case RuleEmptyTest:
 		return 12
+	case RuleLogicKernel:
+		return 13
+	case RuleLogicFGCBV:
+		return 14
+	case RuleLogicEffectRow:
+		return 15
+	case RulePureLeaf:
+		return 16
 	default:
 		return 99
 	}
@@ -309,6 +334,10 @@ func allRulesOrdered() []RuleID {
 		RuleConfigError,
 		RuleCompileError,
 		RuleDepBoundary,
+		RuleLogicKernel,
+		RuleLogicFGCBV,
+		RuleLogicEffectRow,
+		RulePureLeaf,
 		RuleTypedNilIface,
 		RuleSwitchExhaustive,
 		RuleStructMissingField,
