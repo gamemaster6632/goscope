@@ -5,6 +5,8 @@ import (
 	"go/token"
 	"go/types"
 	"strings"
+
+	"golang.org/x/tools/go/types/typeutil"
 )
 
 // pureType rejects channel-bearing type declarations in pure packages.
@@ -52,6 +54,7 @@ func (c *checker) pureFunc(d *ast.FuncDecl) {
 	}
 	tainted := c.aliasClosure(d.Body, inputs)
 	closures := closureVars(c.info, d.Body)
+	buffers := localPrintBuffers(c.info, d.Body)
 
 	ast.Inspect(d.Body, func(n ast.Node) bool {
 		switch s := n.(type) {
@@ -80,11 +83,11 @@ func (c *checker) pureFunc(d *ast.FuncDecl) {
 				}
 			}
 		case *ast.Ident:
-			if v, ok := c.info.Uses[s].(*types.Var); ok && v.Pkg() != nil && v.Parent() == v.Pkg().Scope() && !IsSentinelVar(v) {
+			if v, ok := c.info.Uses[s].(*types.Var); ok && v.Pkg() != nil && v.Parent() == v.Pkg().Scope() && !IsSentinelVar(v) && !c.tables[v] {
 				c.fail(s.Pos(), "pure function reads or writes global %s", v.Name())
 			}
 		case *ast.CallExpr:
-			c.pureCallSite(s, tainted, closures)
+			c.pureCallSite(s, tainted, closures, buffers)
 		}
 		return true
 	})
@@ -231,7 +234,123 @@ func closureVars(info *types.Info, body *ast.BlockStmt) map[types.Object]bool {
 	return lit
 }
 
-func (c *checker) pureCallSite(call *ast.CallExpr, tainted, closures map[types.Object]bool) {
+func isFprint(fn *types.Func) bool {
+	if fn == nil || fn.Pkg() == nil || fn.Pkg().Path() != "fmt" {
+		return false
+	}
+	switch fn.Name() {
+	case "Fprint", "Fprintf", "Fprintln":
+		return true
+	}
+	return false
+}
+
+func bufferAddress(call *ast.CallExpr) (*ast.UnaryExpr, *ast.Ident) {
+	if len(call.Args) > 0 {
+		if addr, ok := unparen(call.Args[0]).(*ast.UnaryExpr); ok && addr.Op == token.AND {
+			id, _ := unparen(addr.X).(*ast.Ident)
+			return addr, id
+		}
+	}
+	return nil, nil
+}
+
+// A local Buffer can still share a caller's backing store (e.g. b := *arg).
+// Prove that it starts empty, is never replaced, and its address is only
+// taken as the direct writer argument of fmt.Fprint*.
+func localPrintBuffers(info *types.Info, body *ast.BlockStmt) map[types.Object]bool {
+	buffers := make(map[types.Object]bool)
+	writers := make(map[*ast.UnaryExpr]bool)
+	bind := func(lhs ast.Expr, i, count int, rhs []ast.Expr) {
+		id, ok := unparen(lhs).(*ast.Ident)
+		if !ok {
+			return
+		}
+		v, ok := info.Defs[id].(*types.Var)
+		if !ok {
+			delete(buffers, info.Uses[id])
+			return
+		}
+		if v.Kind() != types.LocalVar || !(isStdNamed(v.Type(), "strings", "Builder") || isStdNamed(v.Type(), "bytes", "Buffer")) {
+			return
+		}
+		if len(rhs) == 0 {
+			buffers[v] = true
+		} else if len(rhs) == count {
+			lit, ok := unparen(rhs[i]).(*ast.CompositeLit)
+			buffers[v] = ok && len(lit.Elts) == 0
+		}
+	}
+	for n := range ast.Preorder(body) {
+		switch x := n.(type) {
+		case *ast.ValueSpec:
+			for i, id := range x.Names {
+				bind(id, i, len(x.Names), x.Values)
+			}
+		case *ast.AssignStmt:
+			for i, lhs := range x.Lhs {
+				bind(lhs, i, len(x.Lhs), x.Rhs)
+			}
+		case *ast.RangeStmt:
+			for _, lhs := range []ast.Expr{x.Key, x.Value} {
+				if id, ok := unparen(lhs).(*ast.Ident); ok {
+					delete(buffers, info.Uses[id])
+				}
+			}
+		case *ast.CallExpr:
+			if addr, id := bufferAddress(x); id != nil {
+				if fn, _ := typeutil.Callee(info, x).(*types.Func); isFprint(fn) {
+					writers[addr] = true
+				}
+			}
+		case *ast.UnaryExpr:
+			if x.Op == token.AND && !writers[x] {
+				if id, ok := unparen(x.X).(*ast.Ident); ok {
+					delete(buffers, info.Uses[id])
+				}
+			}
+		}
+	}
+	return buffers
+}
+
+// fmt can invoke methods hidden behind interfaces, including inside an
+// aggregate. Require concrete data before checking the statically known methods.
+func concreteFormatValue(t types.Type) bool {
+	switch u := t.Underlying().(type) {
+	case *types.Basic:
+		return true
+	case *types.Array:
+		return concreteFormatValue(u.Elem())
+	case *types.Struct:
+		for i := range u.NumFields() {
+			if !concreteFormatValue(u.Field(i).Type()) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (c *checker) checkPrint(call *ast.CallExpr, label string, buffers map[types.Object]bool) {
+	_, id := bufferAddress(call)
+	if id == nil || !buffers[c.info.Uses[id]] {
+		c.fail(call.Pos(), "%s writer must be &local for a fresh strings.Builder or bytes.Buffer", label)
+		return
+	}
+	for _, arg := range call.Args[1:] {
+		if t := c.info.TypeOf(arg); t == nil || !concreteFormatValue(t) {
+			c.fail(arg.Pos(), "%s needs concrete value arguments to verify formatting methods", label)
+			return
+		}
+	}
+	if why := c.m.formatsUnchecked(c.info, call.Args[1:]); why != "" {
+		c.fail(call.Pos(), "impure formatting in %s: %s", label, why)
+	}
+}
+
+func (c *checker) pureCallSite(call *ast.CallExpr, tainted, closures, buffers map[types.Object]bool) {
 	cls := c.m.Classify(c.info, call)
 	switch cls.Kind {
 	case CallConversion, CallLeaf, CallFallibleLeaf, CallBuiltin:
@@ -261,6 +380,12 @@ func (c *checker) pureCallSite(call *ast.CallExpr, tainted, closures map[types.O
 		}
 		c.fail(call.Pos(), "dynamic call %s cannot be proven pure: %s", cls.Label, cls.Why)
 	case CallUnknown:
+		// Keep this exception out of Classify: logic calls retain the ordinary
+		// effect and fallibility rules, even when a writer looks harmless.
+		if isFprint(cls.Func) {
+			c.checkPrint(call, cls.Label, buffers)
+			return
+		}
 		if cls.Func != nil && cls.Func.Pkg() != nil && pureLeafStdlib(cls.Func) {
 			c.pureMutatingCall(call, cls, tainted)
 			return

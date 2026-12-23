@@ -42,7 +42,7 @@ Generated files (`// Code generated ... DO NOT EDIT.`) are automatically skipped
 | `unchecked-goroutine` | Fire-and-forget `go ...` calls lacking `context.Context` or `WaitGroup` coordination | `//goscope:allow-goroutine: <reason>` |
 | `param-mutation` | Hidden in-place mutation of slice/map parameters in `//goscope:readonly` or read/query/format functions | `//goscope:mutates-param: <reason>` |
 | `no-init-func` | Package `init()` functions causing implicit load-order coupling | `//goscope:allow-init: <reason>` |
-| `no-mutable-global` | Mutable package-level `var` state or side-effecting `var _ = call()` (allows sentinel errors, compiled regexes, `var _ Iface = (*T)(nil)`) | `//goscope:allow-global: <reason>` |
+| `no-mutable-global` | Mutable package-level `var` state or side-effecting `var _ = call()` (allows sentinel errors, compiled regexes, `var _ Iface = (*T)(nil)` and proven read-only tables in pure packages) | `//goscope:allow-global: <reason>` |
 | `empty-test` | Smoke-only `Test*` functions with zero reachable assertions, unconditional `t.Skip`, or constant tautologies | `//goscope:allow-empty-test: <reason>` |
 
 ## Project Config (`.goscope.json`)
@@ -84,7 +84,7 @@ Entries are module-relative package directories (subpackages included). A port k
 | `logic-kernel` | Value-only code: no pointers, slices, maps, channels, closures, `defer`/`go`/`select`/`goto`/`panic`, `any`, uninitialized `var`, partial struct literals, mutable globals, recursion, or unbounded loops; `switch` on enums and sealed interfaces is exhaustive |
 | `logic-fgcbv` | At most one effectful or fallible call per statement, never nested in an expression, condition, return, literal, or argument |
 | `logic-effect-row` | No unclassified calls or dynamic dispatch outside declared ports; inferred effects, errors, undos, and state transitions, including those that pure helpers make, stay within the directives |
-| `pure-leaf` | Packages in `pure_packages` perform no port calls or I/O, touch no globals, and never mutate caller-visible state |
+| `pure-leaf` | Packages in `pure_packages` perform no port calls or external I/O, access no mutable globals and never mutate caller-visible state |
 
 Ports and `context.Context` may only be parameters or method receivers, never stored in data. A slice may be wrapped in an opaque type marked `//goscope:immutable`, which the view reports as an assumption. Optional directives on a logic function:
 
@@ -102,6 +102,14 @@ Ports and `context.Context` may only be parameters or method receivers, never st
 - a next state that it cannot determine, for example one computed by arithmetic or read from a slice, because the directive is then unverified.
 
 Returning an error rejects a state, and handing it on unchanged is not a move.
+
+### Pure math, formatting and lookup tables
+
+The [audiotune Round 2 log](examples/audiotune/DOGFOOD_FEEDBACK.md) records three changes in v0.6.
+
+- **Complex math.** Both package roles accept `math/cmplx`, including `cmplx.Abs`, `cmplx.Phase` and `cmplx.Exp`.
+- **Formatting.** A pure leaf may call `fmt.Fprintf`, `fmt.Fprint` or `fmt.Fprintln` with `&b` when `b` is a fresh local `strings.Builder` or `bytes.Buffer`. Start with a zero declaration or an empty literal. Reassignment, other uses of the address, parameters, fields, globals and arbitrary writers fail the proof. The formatted values must be concrete scalars, arrays or structs with verifiable formatting methods. The `err-ignored` rule already permits the discarded write error on these in-memory buffers. That exemption alone never proves purity. Logic packages retain their ordinary effect and FGCBV checks.
+- **Lookup tables.** Both `pure-leaf` and `no-mutable-global` accept unexported arrays initialized with literal, constant data, e.g. `var isoFreqs = [3]float64{125, 250, 500}`. Nested arrays work. The proof requires plain arrays of built-in scalar values and rejects raw addresses and defined types that could have pointer methods. A write anywhere in the package, including a range target or increment, taking the address of the array or an element, or slicing at any depth disqualifies the table. Pass the array by value to work on a copy. Use a local constructor for computed tables.
 
 ## Semantic View
 

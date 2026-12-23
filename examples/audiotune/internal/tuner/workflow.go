@@ -4,18 +4,22 @@ import (
 	"errors"
 
 	"example.com/audiotune/internal/domain"
+	"example.com/audiotune/internal/dsp"
 	"example.com/audiotune/internal/policy"
 )
 
 var (
-	ErrWrongState      = errors.New("session is not in the expected state")
-	ErrAlreadyOptimal  = errors.New("audio pipeline already satisfies safe user-space targets")
-	ErrAudioRejected   = errors.New("audio settings update rejected by OS")
-	ErrAudioUnknown    = errors.New("audio settings update outcome unknown; manual check required")
-	ErrPowerRejected   = errors.New("power settings update rejected (elevation required)")
-	ErrPowerUnknown    = errors.New("power settings update outcome unknown; manual check required")
-	ErrNoBackup        = errors.New("no backup id recorded for rollback")
-	ErrVerifyRegressed = errors.New("post-apply verification detected score regression")
+	ErrWrongState        = errors.New("session is not in the expected state")
+	ErrAlreadyOptimal    = errors.New("audio pipeline already satisfies safe user-space targets")
+	ErrAudioRejected     = errors.New("audio settings update rejected by OS")
+	ErrAudioUnknown      = errors.New("audio settings update outcome unknown; manual check required")
+	ErrPowerRejected     = errors.New("power settings update rejected (elevation required)")
+	ErrPowerUnknown      = errors.New("power settings update outcome unknown; manual check required")
+	ErrNoBackup          = errors.New("no backup id recorded for rollback")
+	ErrVerifyRegressed   = errors.New("post-apply verification detected score regression")
+	ErrInvalidExportPath = errors.New("export destination path must not be empty")
+	ErrInvalidSampleRate = errors.New("sample rate must be within [8000, 384000] Hz")
+	ErrEQVerifyFailed    = errors.New("exported Equalizer APO config failed read-back integrity verification")
 )
 
 // Audit inspects this PC's Windows audio setup and produces a deterministic tuning plan.
@@ -170,4 +174,47 @@ func Rollback(s domain.Session, backup Backup, audio AudioSettings, power PowerS
 	}
 	rolled := policy.MarkRolledBack(s, restored)
 	return rolled, nil
+}
+
+// ExportEQProfile formats an Equalizer APO config for profile/sampleRateHz, writes it, verifies read-back integrity,
+// and compensates with EQConfigStore.Delete if verification fails.
+//goscope:effects EQConfigStore.Save, EQConfigStore.Verify, EQConfigStore.Delete
+//goscope:errors ErrInvalidExportPath, ErrInvalidSampleRate, ErrEQVerifyFailed, EQConfigStore.Save, EQConfigStore.Verify, EQConfigStore.Delete
+func ExportEQProfile(profile domain.TargetProfile, sampleRateHz int, path string, store EQConfigStore) (domain.EQExportResult, error) {
+	empty := policy.NewEQExportResult("", profile, 0, 0, 0, 0)
+	if path == "" {
+		return empty, ErrInvalidExportPath
+	}
+	if sampleRateHz < 8000 || sampleRateHz > 384000 {
+		return empty, ErrInvalidSampleRate
+	}
+	preset := dsp.PresetFor(profile)
+	fs := float64(sampleRateHz)
+	peakDB := dsp.CascadePeakGainDB(preset, fs)
+	preampDB := dsp.RequiredPreampDB(preset, fs)
+	content := policy.FormatEqualizerAPO(preset, sampleRateHz)
+
+	saveErr := store.Save(path, content)
+	if saveErr != nil {
+		return empty, saveErr
+	}
+
+	ok, verErr := store.Verify(path, content)
+	if verErr != nil {
+		delErr := store.Delete(path)
+		if delErr != nil {
+			return empty, delErr
+		}
+		return empty, verErr
+	}
+	if !ok {
+		delErr := store.Delete(path)
+		if delErr != nil {
+			return empty, delErr
+		}
+		return empty, ErrEQVerifyFailed
+	}
+
+	res := policy.NewEQExportResult(path, profile, sampleRateHz, preampDB, peakDB, len(content))
+	return res, nil
 }

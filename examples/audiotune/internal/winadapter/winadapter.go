@@ -22,6 +22,7 @@ var (
 	_ tuner.Backup        = (*FileBackup)(nil)
 	_ tuner.AudioSettings = (*WindowsAudioSettings)(nil)
 	_ tuner.PowerSettings = (*WindowsPowerSettings)(nil)
+	_ tuner.EQConfigStore = (*FileEQConfigStore)(nil)
 )
 
 const inspectScript = `
@@ -245,6 +246,38 @@ func (b *FileBackup) Delete(id string) error {
 		return nil
 	}
 	err := os.Remove(filepath.Join(b.Dir, id+".json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// FileEQConfigStore persists, verifies, and removes Equalizer APO config files on disk.
+type FileEQConfigStore struct{}
+
+// Save writes content to path, creating parent directories if necessary.
+func (s *FileEQConfigStore) Save(path string, content string) error {
+	dir := filepath.Dir(path)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	return os.WriteFile(path, []byte(content), 0o644)
+}
+
+// Verify reads path back from disk and checks exact byte-for-byte equality with expected.
+func (s *FileEQConfigStore) Verify(path string, expected string) (bool, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false, err
+	}
+	return string(raw) == expected, nil
+}
+
+// Delete removes the exported config file (idempotent if already absent).
+func (s *FileEQConfigStore) Delete(path string) error {
+	err := os.Remove(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}

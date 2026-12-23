@@ -1,8 +1,8 @@
-# goscope v0.5 Dogfooding Feedback Log (`examples/audiotune`)
+# goscope v0.5 and v0.6 Dogfooding Feedback Log (`examples/audiotune`)
 
 Built a real Windows audio-quality auditing, reversible tuning, and pure-Go DSP tool (`audiotune`) under `goscope` v0.5 (`logic_packages: ["internal/tuner"]`, `pure_packages: ["internal/policy", "internal/dsp"]`).
 
-Below are every genuine bug, friction point, and win encountered during actual development — **not synthetic benchmarks**.
+This log records the findings from two rounds of development and their status in v0.6.
 
 ---
 
@@ -72,7 +72,7 @@ Below are every genuine bug, friction point, and win encountered during actual d
 
 ## Status in v0.6
 
-Measured with both versions on this example as committed (v0.5 prints 81 rows for `Optimize` here, not the 66 noted above).
+These measurements use the original example at `419e138`, before the Round 2 expansion. On that revision v0.5 prints 81 rows for `Optimize`. The earlier development run recorded 66.
 
 | Finding | v0.5 | v0.6 |
 | :-- | :-- | :-- |
@@ -81,3 +81,45 @@ Measured with both versions on this example as committed (v0.5 prints 81 rows fo
 | 3. `-budget 20000` | matrix and assumptions missing, 97 lines omitted | the whole view fits (14,167 bytes instead of 26,800) |
 | 3. `-budget 4000` | matrix and assumptions missing | matrix and assumptions complete, cuts in the ledgers counted in place |
 | 4. Multi-source transitions | undocumented | described in the README |
+
+---
+
+## Round 2 Dogfooding: Full DSP Engine, Equalizer APO Formatter & Transactional EQ Export
+
+Expanded `examples/audiotune` with RBJ biquad topologies (`PK`/`LSC`/`HSC`/`HP`), analytic complex transfer-function evaluation `H(e^{jw})`, exact frequency-domain peak-gain preamp sweeps, ITU-R BS.1770-4 K-weighting + gated LUFS, a 4x oversampled 12-tap Kaiser-sinc True-Peak detector (`[4][12]float64`), high-pass TPDF noise-shaped dither, Equalizer APO / Bode formatters in `internal/policy`, and a transactional `tuner.ExportEQProfile` workflow with `EQConfigStore.{Save,Verify,Delete}`.
+
+### 7. Resolved — complex math
+- **Where**: `internal/kernel/classify.go` (`pureStdlib`)
+- **What happened**:
+  Implementing analytic transfer-function evaluation `H(e^{jw})` in `internal/dsp` (a `pure_packages` leaf), Go's `complex`, `real`, and `imag` builtins are on the pure allow-list, yet `math/cmplx` (`cmplx.Abs`, `cmplx.Phase`, `cmplx.Exp`) is **not** in `pureStdlib`. We wrote explicit `(re, im)` scalar complex multiplication/division using `math.Hypot` and `math.Atan2`.
+- **Resolution** — v0.6 admits `math/cmplx` in both roles. The tests exercise `Abs`, `Phase` and `Exp`, and `dsp.EvalBiquad` now uses the first two directly.
+
+### 8. Resolved — formatting to a local buffer
+- **Where** — `internal/kernel/pure.go` and `internal/guard/rules.go`
+- **What happened**:
+  While `strings.Builder` and `fmt.Sprintf` are allowed in `pure_packages`, `fmt.Fprintf` is excluded (because its first parameter is `io.Writer`), even when the concrete receiver is a local `&strings.Builder`. Writing `FormatEqualizerAPO` and `FormatBodeTable` required `b.WriteString(fmt.Sprintf(...))` instead of `fmt.Fprintf(&b, ...)`.
+- **Resolution** — both formatters now call `fmt.Fprintf(&b, ...)` directly. The same rule admits `Fprint` and `Fprintln` with a fresh local `strings.Builder` or `bytes.Buffer`, concrete value arguments and verified formatting methods. The guard already accepts the ignored write error for these buffers. Passing `&b` to a helper such as `writeAPOFilterLine` or writing through a builder parameter still fails `pure-leaf`. Returning a formatted string from a helper works. Logic packages retain their effect and FGCBV checks.
+
+### 9. Resolved — fixed-size lookup tables
+- **Where**: `internal/kernel/pure.go` (global `var` check)
+- **What happened**:
+  Go lacks `const` arrays, and `pure_packages` rightly forbids reading package-level `var`s (`pure function reads or writes global`). For fixed DSP tables like the 10-band ISO frequencies (`[10]float64`) and the 4-phase 12-tap Kaiser-sinc kernel (`[4][12]float64`), we constructed arrays locally inside pure functions (`TruePeakKernel4x()` returning `[4][12]float64` by value so callers compute once and pass the fixed array per sample).
+- **Observation / Suggestion**:
+  Fixed-size Go arrays `[12]float64` and `[4][12]float64` passed by value worked **with zero issues and zero slice allocations** in `pure_packages`! That is a genuine win. Optionally, an explicit `//goscope:const` (or read-only array-literal check) for package-level fixed arrays would avoid recomputing static tables inside pure leaves.
+- **Resolution** — `isoFreqs` is now a package-level `[10]float64`. Both `pure-leaf` and `no-mutable-global` check the entire package for writes, address-taking and slices. Only unexported, literal-initialized arrays of built-in scalar constants qualify, including nested arrays. Defined types can have implicit pointer-receiver calls, so they fail closed. The computed `TruePeakKernel4x` remains a local value passed by copy.
+
+### 10. [Real Win] Clean 5-row Transactional Ledger + Explicit-Zero Catch in `ExportEQProfile`
+- `goscope check` immediately caught `internal/tuner/workflow.go:184 [logic-kernel] uninitialized var empty is an implicit zero value (initialize it)` when writing `ExportEQProfile`, pushing us to use an explicit pure constructor `policy.NewEQExportResult(...)`.
+- In `goscope view`, `ExportEQProfile` produced a crystal-clear 5-row partial-failure ledger (`1.E`, `2.E`, `2.E+E`, `4.E`, `exit`) proving that both `EQConfigStore.Verify` I/O errors and content-mismatch exits (`ErrEQVerifyFailed`) invoke `EQConfigStore.Delete(path)` with `ledger_warnings=0`, `unknown_effects=0`, and `kernel_violations=0`.
+- **Minor ledger display note**: on the `exit` row (`ErrEQVerifyFailed`), the `committed` column renders `-` while `undo` shows `EQConfigStore.Delete` (because `EQConfigStore.Delete` already ran and canceled `EQConfigStore.Save` before returning `ErrEQVerifyFailed`), whereas `2.E` shows `committed=EQConfigStore.Save | undo=EQConfigStore.Delete`. Both are sound, though visually slightly asymmetric when comparing an error-return undo (`2.E`) against a post-read boolean-guard undo (`exit`).
+- **Earlier three-row version** — the sibling workflow had `1.E`, `2.E` and `2.E+E`. Its ledger showed `EQConfigStore.Delete` compensating `Save` on a verification error and `NONE(EQConfigStore.Save)` if compensation failed, with zero warnings or unknown effects. The integrated workflow retains those paths and adds the content-mismatch cases.
+
+### 11. Other Round 2 results
+
+- The sibling implementation passed the pure checks with Butterworth HPF, low and high shelves, scalar `Hypot`, `Atan2`, `Exp`, `Log` and `Tan`, a modified Bessel `I0` Kaiser window and a `[4][12]float64` polyphase detector. Its high-pass TPDF step threaded `seed` and the previous uniform sample through the return values. The integrated version carries both in `HPDFState`.
+- `switch-exhaustive` caught two uses of `default` for `domain.FilterPeaking` in the sibling's `dsp.FilterCoeffs` and `policy.apoFilterCode`. Explicit cases protect against silent fallback when another filter topology is added.
+- The integrated Bode display plots net gain alongside frequency, cascade gain, net gain and phase. Both PCM widths round-trip, and the extensible reader checks the entire PCM GUID. The 48 kHz tests cover all ten BS.1770-4 coefficients within `1e-6` and the dither test checks lag-one correlation near `-0.5`.
+
+### Integrated measurements
+
+Both `goscope check` runs report `issues=0`. With `-budget 20000` the example renders in 18,355 bytes with `functions=4/4`, `failure_rows=41`, `ledger_warnings=0`, `unknown_effects=0` and `kernel_violations=0`. The entire `STATE_MATRIX` and `ASSUMPTIONS` fit. At 4,000 bytes the expanded example keeps the matrix and port contracts and counts omitted pure leaves. At 8,000 bytes all assumptions fit again.

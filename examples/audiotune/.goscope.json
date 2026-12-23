@@ -1,8 +1,8 @@
 {
   "layers": {
     "internal/domain": [],
-    "internal/policy": ["internal/domain"],
     "internal/dsp": ["internal/domain"],
+    "internal/policy": ["internal/domain", "internal/dsp"],
     "internal/tuner": ["internal/domain", "internal/policy", "internal/dsp"],
     "internal/winadapter": ["internal/domain", "internal/tuner"],
     "internal/wavio": ["internal/domain", "internal/dsp"],
@@ -19,6 +19,9 @@
     "AudioSettings.Restore": {"kind": "undo", "compensates": "AudioSettings.Apply", "idempotent": true},
     "PowerSettings.Apply": {"kind": "external", "outcome": "three_valued"},
     "PowerSettings.Restore": {"kind": "undo", "compensates": "PowerSettings.Apply", "idempotent": true},
-    "Verifier.Check": {"kind": "read", "outcome": "error"}
+    "Verifier.Check": {"kind": "read", "outcome": "error"},
+    "EQConfigStore.Save": {"kind": "write", "outcome": "error"},
+    "EQConfigStore.Delete": {"kind": "undo", "compensates": "EQConfigStore.Save", "idempotent": true},
+    "EQConfigStore.Verify": {"kind": "read", "outcome": "error"}
   }
 }

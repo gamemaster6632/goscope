@@ -42,7 +42,7 @@ func TestAudiotune(t *testing.T) {
 	}
 
 	t.Run("ledger", func(t *testing.T) {
-		for name, want := range map[string]int{"Audit": 1, "Optimize": 31, "Rollback": 4} {
+		for name, want := range map[string]int{"Audit": 1, "ExportEQProfile": 5, "Optimize": 31, "Rollback": 4} {
 			if got := len(funcView(t, s.prog, "internal/tuner."+name).Failures); got != want {
 				t.Errorf("%s has %d ledger rows, want %d", name, got, want)
 			}
@@ -84,7 +84,7 @@ func TestAudiotune(t *testing.T) {
 		}
 		matrix := full[strings.Index(full, "== STATE_MATRIX"):strings.Index(full, "== ASSUMPTIONS")]
 		assumptions := full[strings.Index(full, "== ASSUMPTIONS"):strings.Index(full, "== internal/tuner.Audit")]
-		for _, n := range []string{"unknown_effects=0", "port Verifier.Check", "implicit_aborts=0", "internal/policy.Score #", "assumed immutable: "} {
+		for _, n := range []string{"unknown_effects=0", "port Verifier.Check", "port EQConfigStore.Verify", "implicit_aborts=0", "internal/policy.Score #", "assumed immutable: "} {
 			if !strings.Contains(assumptions, n) {
 				t.Fatalf("the assumptions do not mention %q:\n%s", n, assumptions)
 			}
@@ -100,7 +100,7 @@ func TestAudiotune(t *testing.T) {
 				}
 				continue
 			}
-			want := []string{"SEMANTIC_VIEW ", "failure_rows=36", "lines omitted; raise -budget]"}
+			want := []string{"SEMANTIC_VIEW ", "failure_rows=41", "lines omitted; raise -budget]"}
 			if maxBytes >= 600 {
 				want = append(want, "== STATE_MATRIX", "== ASSUMPTIONS", "unknown_effects=0")
 			}
@@ -108,7 +108,10 @@ func TestAudiotune(t *testing.T) {
 				want = append(want, matrix, "assumed immutable: ", "implicit_aborts=0")
 			}
 			if maxBytes >= 4000 {
-				want = append(want, assumptions, "== internal/tuner.Optimize @", "ledger rows omitted")
+				want = append(want, "port EQConfigStore.Verify", "port Verifier.Check", "== internal/tuner.Optimize @", "ledger rows omitted")
+			}
+			if maxBytes >= 8000 {
+				want = append(want, assumptions)
 			}
 			for _, w := range want {
 				if !strings.Contains(out, w) {

@@ -282,7 +282,7 @@ func pureStdlib(fn *types.Func) bool {
 	}
 	name := fn.Name()
 	switch fn.Pkg().Path() {
-	case "math", "math/bits", "unicode", "unicode/utf8", "strings", "cmp", "strconv":
+	case "math", "math/bits", "math/cmplx", "unicode", "unicode/utf8", "strings", "cmp", "strconv":
 		return true
 	case "errors":
 		return name == "New" || name == "Is" || name == "Join" || name == "Unwrap"

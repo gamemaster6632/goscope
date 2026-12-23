@@ -2,6 +2,7 @@ package guard
 
 import (
 	"fmt"
+	"go/types"
 	"sort"
 	"strings"
 
@@ -163,6 +164,17 @@ func Run(ws *loader.Workspace, opts Options) Result {
 		if pkg.TypesInfo == nil {
 			continue
 		}
+		var tables map[types.Object]bool
+		relPkg := "."
+		if pkg.PkgPath != ws.ModPath {
+			relPkg = strings.TrimPrefix(pkg.PkgPath, ws.ModPath+"/")
+		}
+		for _, entry := range cfg.PurePackages {
+			if config.Covers(entry, relPkg) {
+				tables = kernel.ReadOnlyTables(pkg)
+				break
+			}
+		}
 		for i, file := range pkg.Syntax {
 			if i >= len(pkg.CompiledGoFiles) {
 				continue
@@ -180,7 +192,7 @@ func Run(ws *loader.Workspace, opts Options) Result {
 			checkTypedNilInterfaces(ws, pkg, file, relFile, comments, ctx)
 			checkExhaustiveSwitches(ws, pkg, file, relFile, comments, idx, ctx)
 			checkNoInitFunc(ws, file, relFile, comments, ctx)
-			checkNoMutableGlobals(ws, pkg, file, relFile, comments, ctx)
+			checkNoMutableGlobals(ws, pkg, file, relFile, comments, tables, ctx)
 			checkUncheckedGoroutines(ws, pkg, file, relFile, comments, ctx)
 			checkParamMutation(ws, pkg, file, relFile, comments, ctx)
 			checkDepBoundaries(ws, pkg, file, relFile, comments, cfg, ctx)

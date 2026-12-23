@@ -35,3 +35,11 @@ type PowerSettings interface {
 type Verifier interface {
 	Check() (domain.SystemSnapshot, error)
 }
+
+// EQConfigStore persists, verifies, and removes generated Equalizer APO configuration files.
+//goscope:port
+type EQConfigStore interface {
+	Save(path string, content string) error
+	Verify(path string, expected string) (bool, error)
+	Delete(path string) error
+}

@@ -81,8 +81,12 @@ func (m *Module) checkPackage(p *packages.Package, role Role) []Diag {
 		return out
 	}
 
+	var tables map[types.Object]bool
+	if role == RolePure {
+		tables = ReadOnlyTables(p)
+	}
 	for _, file := range m.Files(p) {
-		c := &checker{m: m, pkg: p, info: p.TypesInfo, rule: rule, role: role}
+		c := &checker{m: m, pkg: p, info: p.TypesInfo, rule: rule, role: role, tables: tables}
 		c.file(file)
 		out = append(out, c.diags...)
 	}
@@ -94,6 +98,7 @@ type checker struct {
 	m      *Module
 	pkg    *packages.Package
 	info   *types.Info
+	tables map[types.Object]bool
 	rule   string
 	role   Role
 	diags  []Diag
@@ -136,7 +141,7 @@ func (c *checker) file(file *ast.File) {
 // importAllowed is the positive list of standard-library imports per role.
 func importAllowed(role Role, path string) bool {
 	switch path {
-	case "errors", "fmt", "strings", "strconv", "math", "math/bits", "unicode", "unicode/utf8", "cmp", "time":
+	case "errors", "fmt", "strings", "strconv", "math", "math/bits", "math/cmplx", "unicode", "unicode/utf8", "cmp", "time":
 		return true
 	case "context":
 		return role == RoleLogic
@@ -182,7 +187,7 @@ func (c *checker) genDecl(d *ast.GenDecl) {
 	}
 }
 
-// globalVar admits only sentinel errors and blank compile-time assertions.
+// globalVar admits sentinel errors, blank assertions and proven pure-leaf tables.
 func (c *checker) globalVar(vs *ast.ValueSpec) {
 	blank := true
 	for _, n := range vs.Names {
@@ -201,8 +206,11 @@ func (c *checker) globalVar(vs *ast.ValueSpec) {
 	sentinel := len(vs.Values) == len(vs.Names)
 	for i, n := range vs.Names {
 		v, ok := c.info.Defs[n].(*types.Var)
+		if c.tables[v] {
+			continue
+		}
 		if !ok || !sentinel || !IsError(v.Type()) || !c.isConstantError(vs.Values[i]) {
-			c.fail(n.Pos(), "package-level var %s is shared mutable state (only `var ErrX = errors.New(\"...\")` sentinels are allowed)", n.Name)
+			c.fail(n.Pos(), "package-level var %s is shared mutable state (pass it explicitly or use a constant)", n.Name)
 		}
 	}
 }

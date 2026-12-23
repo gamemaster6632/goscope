@@ -43,13 +43,14 @@ func checkNoInitFunc(
 
 // Rule 7: no-mutable-global
 // Flags mutable package-level variables and side-effecting `var _ = initCall()` initializers.
-// Permits compile-time interface assertions (`var _ Iface = (*T)(nil)`), sentinel errors, and compiled regexes.
+// Also permits proven read-only lookup tables in pure packages.
 func checkNoMutableGlobals(
 	ws *loader.Workspace,
 	pkg *packages.Package,
 	file *ast.File,
 	relFile string,
 	comments map[int][]string,
+	tables map[types.Object]bool,
 	ctx checkerCtx,
 ) {
 	for _, decl := range file.Decls {
@@ -94,7 +95,7 @@ func checkNoMutableGlobals(
 					})
 					continue
 				}
-				if isAllowedImmutableGlobal(pkg, initExpr) {
+				if tables[pkg.TypesInfo.Defs[name]] || isAllowedImmutableGlobal(pkg, initExpr) {
 					continue
 				}
 				ctx.add(Finding{

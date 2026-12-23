@@ -8,6 +8,7 @@ import (
 
 	"example.com/audiotune/internal/domain"
 	"example.com/audiotune/internal/dsp"
+	"example.com/audiotune/internal/policy"
 	"example.com/audiotune/internal/tuner"
 	"example.com/audiotune/internal/wavio"
 	"example.com/audiotune/internal/winadapter"
@@ -28,6 +29,10 @@ func main() {
 		err = cmdApply(args)
 	case "rollback":
 		err = cmdRollback(args)
+	case "bode":
+		err = cmdBode(args)
+	case "export-eq":
+		err = cmdExportEQ(args)
 	case "dsp-demo":
 		err = cmdDSPDemo(args)
 	case "dsp-wav":
@@ -43,7 +48,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "Usage: audiotune <audit|apply|rollback|dsp-demo|dsp-wav> [flags]")
+	fmt.Fprintln(os.Stderr, "Usage: audiotune <audit|apply|rollback|bode|export-eq|dsp-demo|dsp-wav> [flags]")
 }
 
 func parseProfile(name string) domain.TargetProfile {
@@ -128,9 +133,41 @@ func cmdRollback(args []string) error {
 	return nil
 }
 
+func cmdBode(args []string) error {
+	fs := flag.NewFlagSet("bode", flag.ContinueOnError)
+	prof := fs.String("profile", "hifi", "target profile: hifi|lowlatency|headphone")
+	rate := fs.Int("rate", 48000, "sample rate in Hz (e.g. 44100, 48000, 96000)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	preset := dsp.PresetFor(parseProfile(*prof))
+	fmt.Print(policy.FormatBodeTable(preset, *rate))
+	return nil
+}
+
+func cmdExportEQ(args []string) error {
+	fs := flag.NewFlagSet("export-eq", flag.ContinueOnError)
+	prof := fs.String("profile", "hifi", "target profile: hifi|lowlatency|headphone")
+	rate := fs.Int("rate", 48000, "sample rate in Hz (e.g. 44100, 48000, 96000)")
+	outPath := fs.String("out", "eq_config.txt", "output Equalizer APO config.txt path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	store := &winadapter.FileEQConfigStore{}
+	res, err := tuner.ExportEQProfile(parseProfile(*prof), *rate, *outPath, store)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("EXPORTED Equalizer APO config -> %s (%d bytes)\n", res.Path, res.ByteCount)
+	fmt.Printf("  SampleRate=%d Hz | CascadePeak=%+.2f dB | ExactPreamp=%.2f dB (verified)\n", res.SampleRateHz, res.CascadePeakDB, res.PreampDB)
+	return nil
+}
+
 func cmdDSPDemo(args []string) error {
 	fs := flag.NewFlagSet("dsp-demo", flag.ContinueOnError)
 	prof := fs.String("profile", "hifi", "target profile: hifi|lowlatency|headphone")
+	rate := fs.Int("rate", 48000, "sample rate in Hz")
+	bits := fs.Int("bits", 24, "PCM bit depth: 16|24")
 	outDir := fs.String("out-dir", ".audiotune-out", "output directory for audition WAVs")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -141,31 +178,39 @@ func cmdDSPDemo(args []string) error {
 	p := parseProfile(*prof)
 	rawPath := filepath.Join(*outDir, "audition_raw.wav")
 	tunedPath := filepath.Join(*outDir, "audition_tuned.wav")
-	st, err := wavio.GenerateAuditionPair(rawPath, tunedPath, 48000, 3.0, p)
+	st, err := wavio.GenerateAuditionPair(rawPath, tunedPath, *rate, *bits, 3.0, p)
 	if err != nil {
 		return err
 	}
 	preset := dsp.PresetFor(p)
-	fmt.Printf("DSP PRESET: %s (preamp=%.2f dB, target_peak=%.3f)\n", preset.Name, st.AppliedPreampDB, preset.TargetPeak)
-	fmt.Printf("  Raw   WAV: %s | peak=%.2f dBFS | RMS=%.2f dBFS | Win-CAudioLimiter-risk=%t\n", rawPath, st.RawPeakDBFS, st.RawRMSDBFS, st.LimiterRiskRaw)
-	fmt.Printf("  Tuned WAV: %s | peak=%.2f dBFS | RMS=%.2f dBFS | Win-CAudioLimiter-risk=%t\n", tunedPath, st.TunedPeakDBFS, st.TunedRMSDBFS, st.LimiterRiskTuned)
+	fmt.Printf("DSP PRESET: %s (%d Hz / %d-bit PCM, cascade_peak=%+.2f dB, exact_preamp=%.2f dB, ceiling=%.2f dBFS)\n",
+		preset.Name, st.SampleRate, st.BitDepth, st.CascadePeakGainDB, st.AppliedPreampDB, dsp.LinearToDBFS(preset.TargetPeak))
+	fmt.Printf("  Raw   WAV: %s\n    SamplePeak=%.2f dBFS | TruePeak=%.2f dBTP | RMS=%.2f dBFS | Loudness=%.2f LUFS | Win-CAudioLimiter-risk=%t\n",
+		rawPath, st.RawPeakDBFS, st.RawTruePeakDBTP, st.RawRMSDBFS, st.RawLoudnessLUFS, st.LimiterRiskRaw)
+	fmt.Printf("  Tuned WAV: %s\n    SamplePeak=%.2f dBFS | TruePeak=%.2f dBTP | RMS=%.2f dBFS | Loudness=%.2f LUFS | Win-CAudioLimiter-risk=%t\n",
+		tunedPath, st.TunedPeakDBFS, st.TunedTruePeakDBTP, st.TunedRMSDBFS, st.TunedLoudnessLUFS, st.LimiterRiskTuned)
 	return nil
 }
 
 func cmdDSPWAV(args []string) error {
 	fs := flag.NewFlagSet("dsp-wav", flag.ContinueOnError)
-	inPath := fs.String("in", "", "input 16-bit stereo PCM WAV")
-	outPath := fs.String("out", "", "output 16-bit stereo PCM WAV")
+	inPath := fs.String("in", "", "input 16-bit or 24-bit stereo PCM WAV")
+	outPath := fs.String("out", "", "output 16-bit or 24-bit stereo PCM WAV")
+	bits := fs.Int("bits", 0, "output bit depth: 0 (match input), 16, or 24")
 	prof := fs.String("profile", "hifi", "target profile: hifi|lowlatency|headphone")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	st, err := wavio.ProcessWAV(*inPath, *outPath, parseProfile(*prof))
+	st, err := wavio.ProcessWAV(*inPath, *outPath, *bits, parseProfile(*prof))
 	if err != nil {
 		return err
 	}
-	fmt.Printf("PROCESSED %s -> %s (%d Hz, %d frames, preamp=%.2f dB)\n", *inPath, *outPath, st.SampleRate, st.Frames, st.AppliedPreampDB)
-	fmt.Printf("  Peak: %.2f dBFS -> %.2f dBFS | CAudioLimiter risk: %t -> %t\n", st.RawPeakDBFS, st.TunedPeakDBFS, st.LimiterRiskRaw, st.LimiterRiskTuned)
+	fmt.Printf("PROCESSED %s -> %s (%d Hz / %d-bit, %d frames, cascade_peak=%+.2f dB, preamp=%.2f dB)\n",
+		*inPath, *outPath, st.SampleRate, st.BitDepth, st.Frames, st.CascadePeakGainDB, st.AppliedPreampDB)
+	fmt.Printf("  SamplePeak: %.2f dBFS -> %.2f dBFS | TruePeak: %.2f dBTP -> %.2f dBTP\n",
+		st.RawPeakDBFS, st.TunedPeakDBFS, st.RawTruePeakDBTP, st.TunedTruePeakDBTP)
+	fmt.Printf("  Loudness:   %.2f LUFS -> %.2f LUFS | Win-CAudioLimiter risk: %t -> %t\n",
+		st.RawLoudnessLUFS, st.TunedLoudnessLUFS, st.LimiterRiskRaw, st.LimiterRiskTuned)
 	return nil
 }
 
@@ -198,5 +243,9 @@ func printAudit(s domain.Session) {
 		fmt.Printf("  - [PWR ] Audio DPC stability: USBSuspendAC=%t->false, MinCPUAC=%d%%->%d%% (requires Admin)\n", snap.USBSuspendAC, snap.MinCPUACPercent, plan.Power.MinCPUACPercent)
 	}
 	preset := dsp.PresetFor(s.Profile)
-	fmt.Printf("  - [DSP ] Recommended anti-CAudioLimiter preamp: %.2f dB (%s)\n", dsp.RequiredPreampDB(preset), preset.Name)
+	refRate := 48000.0
+	if snap.PhysicalRateHz > 0 {
+		refRate = float64(snap.PhysicalRateHz)
+	}
+	fmt.Printf("  - [DSP ] Recommended anti-CAudioLimiter preamp: %.2f dB (%s)\n", dsp.RequiredPreampDB(preset, refRate), preset.Name)
 }

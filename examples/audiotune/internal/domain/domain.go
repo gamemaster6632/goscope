@@ -143,6 +143,16 @@ func NewRollbackSession(id, backupID string) Session {
 	}
 }
 
+// FilterType selects an RBJ second-order biquad filter topology.
+type FilterType int
+
+const (
+	FilterPeaking FilterType = iota
+	FilterLowShelf
+	FilterHighShelf
+	FilterHighPass
+)
+
 // BiquadCoeffs holds normalized second-order IIR biquad filter coefficients.
 type BiquadCoeffs struct {
 	B0 float64
@@ -158,19 +168,56 @@ type BiquadState struct {
 	Z2 float64
 }
 
-// EQBand specifies one parametric EQ band.
+// KWeightCoeffs holds the two-stage ITU-R BS.1770-4 K-weighting biquad cascade.
+type KWeightCoeffs struct {
+	PreFilter BiquadCoeffs
+	RLBFilter BiquadCoeffs
+}
+
+// KWeightState holds per-channel filter delay memory for K-weighting.
+type KWeightState struct {
+	Pre BiquadState
+	RLB BiquadState
+}
+
+// HPDFState holds scalar state for first-order high-pass TPDF noise-shaped dither.
+type HPDFState struct {
+	Seed uint64
+	Prev float64
+}
+
+// FreqResponse holds analytic cascade magnitude (dB) and phase (radians) at one frequency.
+type FreqResponse struct {
+	FreqHz   float64
+	MagDB    float64
+	PhaseRad float64
+}
+
+// EQBand specifies one parametric or shelf/high-pass EQ band.
 type EQBand struct {
+	Type   FilterType
 	FreqHz float64
 	GainDB float64
 	Q      float64
 }
 
-// EQPreset holds a 3-band audiophile contour + safe preamp headroom (fixed value struct, zero slices!).
+// EQPreset holds a subsonic HPF + 3-band audiophile contour + safe preamp headroom (fixed value struct, zero slices!).
 type EQPreset struct {
-	Name       string
-	PreampDB   float64
-	Band1      EQBand
-	Band2      EQBand
-	Band3      EQBand
-	TargetPeak float64 // linear ceiling, e.g. 0.98 (-0.17 dBFS) to avoid Windows CAudioLimiter
+	Name        string
+	PreampDB    float64
+	SubsonicHPF EQBand
+	Band1       EQBand
+	Band2       EQBand
+	Band3       EQBand
+	TargetPeak  float64 // linear ceiling, e.g. 0.975 (~ -0.22 dBFS) to avoid Windows CAudioLimiter (-0.14 dBFS)
+}
+
+// EQExportResult records a verified Equalizer APO config export from the logic kernel.
+type EQExportResult struct {
+	Path          string
+	Profile       TargetProfile
+	SampleRateHz  int
+	PreampDB      float64
+	CascadePeakDB float64
+	ByteCount     int
 }
