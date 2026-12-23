@@ -15,7 +15,7 @@ var (
 )
 
 // Dispatch applies one event to a session. It carries no transition directive on purpose: goscope
-// v0.6 then leaves it out of the state matrix, which DOGFOOD_FEEDBACK.md records.
+// v0.7 derives one state-matrix column per sealed event variant from the handlers it calls.
 func Dispatch(s domain.Session, ev domain.Event, refs Refs, log Log, files Files) (domain.Session, error) {
 	switch e := ev.(type) {
 	case domain.EvPlan:

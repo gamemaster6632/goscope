@@ -1,0 +1,23 @@
+{
+  "layers": {
+    "internal/domain": [],
+    "internal/policy": ["internal/domain"],
+    "internal/tuner": ["internal/domain", "internal/policy"]
+  },
+  "logic_packages": ["internal/tuner"],
+  "pure_packages": ["internal/policy"],
+  "ports": {
+    "Probe.Inspect": {"kind": "read", "outcome": "error"},
+    "Backup.Save": {"kind": "write", "outcome": "error"},
+    "Backup.Delete": {"kind": "undo", "compensates": "Backup.Save", "idempotent": true},
+    "Backup.Load": {"kind": "read", "outcome": "error"},
+    "Primary.Apply": {"kind": "external", "outcome": "three_valued"},
+    "Primary.Restore": {"kind": "undo", "compensates": "Primary.Apply", "idempotent": true},
+    "Secondary.Apply": {"kind": "external", "outcome": "three_valued"},
+    "Secondary.Restore": {"kind": "undo", "compensates": "Secondary.Apply", "idempotent": true},
+    "Verifier.Check": {"kind": "read", "outcome": "error"},
+    "Store.Save": {"kind": "write", "outcome": "error"},
+    "Store.Delete": {"kind": "undo", "compensates": "Store.Save", "idempotent": true},
+    "Store.Verify": {"kind": "read", "outcome": "error"}
+  }
+}

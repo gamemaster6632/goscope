@@ -9,8 +9,8 @@ import (
 	"github.com/local/goscope/internal/view"
 )
 
-// The audiotune example is the project whose findings the path conditions, the state summaries, and
-// the budget priorities answer; see its DOGFOOD_FEEDBACK.md.
+// The tuner fixture exercises v0.6 path-sensitive guard memoization, pure-leaf state summarization,
+// multi-source transition directives, and ranked budget rendering without depending on an example app.
 
 const (
 	tunerGo  = "internal/tuner/workflow.go"
@@ -18,8 +18,8 @@ const (
 	auditDir = "//goscope:transition Idle, RolledBack -> Audited"
 )
 
-func copyAudiotune(t *testing.T) string {
-	return copyTree(t, filepath.Join("..", "..", "examples", "audiotune"))
+func copyTuner(t *testing.T) string {
+	return copyTree(t, filepath.Join("testdata", "tuner"))
 }
 
 // matrixRows spells the single matrix of the program row by row.
@@ -35,26 +35,26 @@ func matrixRows(t *testing.T, p *view.Program) []string {
 	return out
 }
 
-func TestAudiotune(t *testing.T) {
-	s := observe(t, copyAudiotune(t))
+func TestPathState(t *testing.T) {
+	s := observe(t, copyTuner(t))
 	if len(s.kernel) != 0 || len(s.prog.Errors) != 0 {
-		t.Fatalf("the example must be clean: %v %v", s.kernel, s.prog.Errors)
+		t.Fatalf("the fixture must be clean: %v %v", s.kernel, s.prog.Errors)
 	}
 
 	t.Run("ledger", func(t *testing.T) {
-		for name, want := range map[string]int{"Audit": 1, "ExportEQProfile": 5, "Optimize": 31, "Rollback": 4} {
+		for name, want := range map[string]int{"Audit": 1, "ExportProfile": 5, "Optimize": 31, "Rollback": 4} {
 			if got := len(funcView(t, s.prog, "internal/tuner."+name).Failures); got != want {
 				t.Errorf("%s has %d ledger rows, want %d", name, got, want)
 			}
 		}
 		// A row may not claim that a change was made and, at the same time, that its guard failed.
 		guards := map[string]string{
-			"AudioSettings.Apply": "s.Plan.NeedsAudioPatch",
-			"PowerSettings.Apply": "s.Plan.NeedsPowerPatch && s.Snapshot.IsAdmin",
+			"Primary.Apply":   "s.Plan.NeedsPrimary",
+			"Secondary.Apply": "s.Plan.NeedsSecondary && s.Snapshot.Elevated",
 		}
 		for _, r := range funcView(t, s.prog, "internal/tuner.Optimize").Failures {
-			if r.Undo == "NONE(AudioSettings.Apply)" || strings.HasSuffix(r.Undo, "; NONE(AudioSettings.Apply)") {
-				t.Errorf("row %s claims that audio settings stay changed although everything else was undone: %s", r.ID, r.Action)
+			if r.Undo == "NONE(Primary.Apply)" || strings.HasSuffix(r.Undo, "; NONE(Primary.Apply)") {
+				t.Errorf("row %s claims that primary stays changed although everything else was undone: %s", r.ID, r.Action)
 			}
 			for op, guard := range guards {
 				done := slices.Contains(r.Committed, op) || strings.HasPrefix(r.Step, op)
@@ -84,7 +84,7 @@ func TestAudiotune(t *testing.T) {
 		}
 		matrix := full[strings.Index(full, "== STATE_MATRIX"):strings.Index(full, "== ASSUMPTIONS")]
 		assumptions := full[strings.Index(full, "== ASSUMPTIONS"):strings.Index(full, "== internal/tuner.Audit")]
-		for _, n := range []string{"unknown_effects=0", "port Verifier.Check", "port EQConfigStore.Verify", "implicit_aborts=0", "internal/policy.Score #", "assumed immutable: "} {
+		for _, n := range []string{"unknown_effects=0", "port Verifier.Check", "port Store.Verify", "implicit_aborts=0", "internal/policy.Score #", "assumed immutable: "} {
 			if !strings.Contains(assumptions, n) {
 				t.Fatalf("the assumptions do not mention %q:\n%s", n, assumptions)
 			}
@@ -108,7 +108,7 @@ func TestAudiotune(t *testing.T) {
 				want = append(want, matrix, "assumed immutable: ", "implicit_aborts=0")
 			}
 			if maxBytes >= 4000 {
-				want = append(want, "port EQConfigStore.Verify", "port Verifier.Check", "== internal/tuner.Optimize @", "ledger rows omitted")
+				want = append(want, "port Store.Verify", "port Verifier.Check", "== internal/tuner.Optimize @", "ledger rows omitted")
 			}
 			if maxBytes >= 8000 {
 				want = append(want, assumptions)
@@ -129,9 +129,9 @@ func TestAudiotune(t *testing.T) {
 	})
 }
 
-// TestAudiotuneUndeclaredTransition is the reported case: the directive forgets one source state while
-// a pure helper writes the next state.
-func TestAudiotuneUndeclaredTransition(t *testing.T) {
+// TestPathStateUndeclaredTransition checks that a transition directive forgetting one source state
+// (or contradicting/obscuring a pure helper's next state) is caught and accurately reported.
+func TestPathStateUndeclaredTransition(t *testing.T) {
 	const row = "StateRolledBack | StateAudited | reject | reject"
 	for _, tc := range []struct {
 		name  string
@@ -169,7 +169,7 @@ func TestAudiotuneUndeclaredTransition(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			dir := copyAudiotune(t)
+			dir := copyTuner(t)
 			apply(t, dir, tc.edits)
 			s := observe(t, dir)
 			got := matrixRows(t, s.prog)

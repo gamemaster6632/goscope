@@ -26,8 +26,7 @@ const (
 )
 
 // Outcome is the result of moving a ref. The constants must keep the suffixes Done, Rejected and
-// Unknown: goscope v0.6 recognizes a three-valued result by them and says nothing when it does not
-// (bug 6 in DOGFOOD_FEEDBACK.md).
+// Unknown: goscope check enforces that every three_valued port returns a recognized 3-valued enum.
 type Outcome int
 
 const (
