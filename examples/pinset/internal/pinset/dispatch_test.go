@@ -121,7 +121,14 @@ func (w fakeFiles) Rename(from, to string) error {
 	return nil
 }
 
-func (w fakeFiles) RenameBack(from, to string) error { return w.Rename(to, from) }
+func (w fakeFiles) RenameBack(from, to string) error {
+	if err := w.call("Files.RenameBack(%s,%s)", from, to); err != nil {
+		return err
+	}
+	w.files[from] = w.files[to]
+	delete(w.files, to)
+	return nil
+}
 
 func (w *world) dispatch(s domain.Session, ev domain.Event) (domain.Session, error) {
 	return Dispatch(s, ev, fakeRefs{w}, fakeLog{w}, fakeFiles{w})
@@ -201,7 +208,7 @@ func TestPromoteSingleFault(t *testing.T) {
 
 				effects := func(calls []string) (out []string) {
 					for _, c := range calls {
-						if strings.HasPrefix(c, "Refs.Advance") || strings.HasPrefix(c, "Files.Rename") {
+						if strings.HasPrefix(c, "Refs.Advance(") || strings.HasPrefix(c, "Files.Rename(") {
 							out = append(out, c)
 						}
 					}
@@ -223,7 +230,7 @@ func TestPromoteSingleFault(t *testing.T) {
 					t.Errorf("landed in %v without a cause", got.State)
 				}
 				moved := slices.ContainsFunc(w.saved, func(p domain.PinState) bool { return p == domain.StateReverting })
-				refused := (strings.HasPrefix(label, "Refs.Advance") && fate == domain.OutcomeRejected) || strings.HasPrefix(label, "Files.Rename")
+				refused := (strings.HasPrefix(label, "Refs.Advance(") && fate == domain.OutcomeRejected) || strings.HasPrefix(label, "Files.Rename(")
 				if moved != refused {
 					t.Errorf("reverting = %v, want %v", moved, refused)
 				}

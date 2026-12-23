@@ -150,19 +150,18 @@ func TestOraclePromoteFaultMatrixAndLedgerComparison(t *testing.T) {
 				}
 			}
 			if call.Port == "Files.Rename" && call.Args == "staged->live" {
-				// First rename (live -> backup-sess-oracle) MUST still show as real surviving residue!
-				foundBackup := false
-				foundLiveGone := false
-				for _, fd := range res.Files {
-					if fd.Path == "backup-sess-oracle" && fd.HasAfter && !fd.HadBefore {
-						foundBackup = true
-					}
-					if fd.Path == "live" && fd.HadBefore && !fd.HasAfter {
-						foundLiveGone = true
-					}
+				// With full revertBatch integrated, failing the second rename rolls back both the
+				// backup manifest rename and all promoted mirror refs, and discards the staged file.
+				if got.State != domain.StateRolledBack {
+					t.Errorf("%s: got state %d, want StateRolledBack", name, got.State)
 				}
-				if !foundBackup || !foundLiveGone {
-					t.Errorf("%s: expected first rename (live->backup) surviving residue, got %+v", name, res.Files)
+				if len(res.Refs) != 0 {
+					t.Errorf("%s: expected all mirror refs restored, got refs=%+v", name, res.Refs)
+				}
+				for _, fd := range res.Files {
+					if fd.Path != "staged" {
+						t.Errorf("%s: unexpected surviving file residue %+v (only staged discard expected)", name, fd)
+					}
 				}
 			}
 

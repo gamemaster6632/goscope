@@ -118,3 +118,50 @@ Measured with Wave 1, where `revertBatch` and `recoverBatch` are stubs. Measure 
 - The matrix follows states through four levels of calls and pure helpers. No state is missing from the operations implemented so far.
 - `check` rejected `Journal` methods called from logic while `internal/domain` was not a pure package. Adding it to `pure_packages` made the domain types subject to the same rules, without any change to them.
 - `err-ignored` found a discarded error in the test fakes.
+
+---
+
+## Wave 2 Consolidated Findings (Full Integrated `examples/pinset`)
+
+Measured after merging all four engineers' slices (`internal/domain`, `internal/policy`, `internal/pinset`, `internal/adapter`, `internal/oracle`, `cmd/pinset`, `audit`):
+
+| Command | Result |
+| :-- | :-- |
+| `goscope check -dir examples/pinset ./...` | `PASS pkgs=9 files=23 suppressed=0 issues=0` |
+| `goscope view -dir examples/pinset -budget 60000 ./...` | `functions=17/17 failure_rows=61 ledger_warnings=22 unknown_effects=0 kernel_violations=0` |
+
+### 10. Test-file constants turn a plain string type into an enum and fail production switches (`#28`, `sonnet5.6`)
+
+`domain.OID` is `type OID string` with no constants in `internal/domain`. Defining `const oldOID = domain.OID("...")` inside `internal/policy/policy_test.go` caused two production `switch` statements in `internal/policy/policy.go` (even with `default:`) to fail `[switch-exhaustive] switch on enum OID misses case(s): newOID, oldOID`.
+
+- **Expected:** enum member discovery must inspect only non-test files in the type's declaring package.
+
+### 11. Returning loop branch leaks its effect into loop continuation (`#25` / `#31`, `astra6.3`)
+
+In `undoBatch`, the only `Log.Save` inside the reverse loop is `store(cur, log)` immediately followed by `return cur` on a failed restore — no execution can ever reach the post-loop `Files.Discard` or `OpRollback` append after that save. Yet `goscope view` reports `Log.Save (prior iterations)` as committed on `7.E~{2,3,5}` and `9.E~{2,3,5}`.
+
+- **Root cause:** an effect executed only on a terminating (`return`) branch inside a loop leaks into the loop's continuation summary (`prior iterations`).
+
+### 12. Fault-Injection Oracle vs Ledger Discrepancy Summary (`#30`, `neon-high`)
+
+Running exhaustive single-fault injection across `EvPromote` in `internal/oracle` against `goscope view -json` reported **18 live discrepancies** while `goscope check` passed with `issues=0`:
+- `1 × MissingDispatchMatrix`: `Dispatch` handles all 5 sealed events across 9 states yet has zero columns in `STATE_MATRIX`.
+- `8 × MissingFailureRow`: neither `promoteBatch` nor `Dispatch` has any row mentioning `Refs.Advance`, `Log.Append`, `Refs.Observe`, or `Files.Rename`, even when real injected faults leave surviving `(op, args)` residue or `OutcomeUnknown`.
+- `9 × FalseSwallowed`: explicit non-error landing states (`StateInDoubt`, `StateReverting`) with non-zero `Cause` are all flagged `!SWALLOWED`.
+
+### 13. Seeded `view-diff` Audit (`#34`, `sonnet5.6`)
+
+Planting 5 behavioural defects + 1 cosmetic edit into copies of `examples/pinset` (`audit/seeded_test.go`) showed **`goscope check` catches 0 of 5**, and **`view-diff` raises no risk warning on 3 of 5**:
+- **Revert only step `i`** (2 mirrors remain new while reporting rolled back): **silent** (drops `Refs.Advance (prior iterations)` from rows).
+- **Restore made conditional (`if i > 0`)** (1 mirror left new): **silent** (ledger, matrix, and effects unchanged).
+- **Unknown treated as Done** (keeps advancing mirrors after timeout): **silent** (same `unknown`, same `!SWALLOWED`, no matrix change).
+- **Restore dropped** and **Unknown mapped to `(Quarantined, nil)`**: caught.
+- **Rename + comment only**: correctly `EMPTY`.
+
+### Top Priorities for `goscope` v0.7
+
+1. **Argument/instance identity + loop-continuation soundness** (Bugs 1, 2a, 11) so partial undos never cancel unrelated effects and terminating loop branches never leak into `(prior iterations)`.
+2. **Interprocedural failure, conditional-undo, and `Unknown` propagation** (Bugs 3, 4, 7, 9) so callee failures, conditional compensations, and three-valued undo failures surface in callers.
+3. **Fail-closed `three_valued` contract validation & test-constant isolation** (Bugs 6, 10) in `goscope check`.
+4. **Landing-state column & risk-delta `view-diff` header** (eliminating false `!SWALLOWED` alarms, separating intermediate saved states from landing states, and flagging "unknown outcome continues" / "undo became conditional").
+
