@@ -83,7 +83,7 @@ func (v *machine) ledger() []FailureRow {
 		if len(later) > 0 {
 			flags = append(flags, flagContinues+"("+strings.Join(later, ",")+")")
 		}
-		if len(performed) > 0 && len(f.unknown) > 0 && !v.compensatesAny(performed, f.unknown) {
+		if v.undoWhileUnknown(performed, f.second, f.unknown) {
 			flags = append(flags, flagUndoUnknown)
 		}
 
@@ -158,6 +158,26 @@ func (v *machine) exitRow(p *pstate) (rankedRow, bool) {
 			Canon:     "exit | " + p.retCanon,
 		},
 	}, true
+}
+
+func (v *machine) undoWhileUnknown(performed []string, second string, unknown []string) bool {
+	if len(unknown) == 0 {
+		return false
+	}
+	var priorUnknown []string
+	for _, u := range unknown {
+		if second == "" || u != second {
+			priorUnknown = append(priorUnknown, u)
+		}
+	}
+	if len(priorUnknown) == 0 {
+		return false
+	}
+	attempted := performed
+	if second != "" {
+		attempted = append(slices.Clone(performed), second)
+	}
+	return len(attempted) > 0 && !v.compensatesAny(attempted, priorUnknown)
 }
 
 func (v *machine) compensatesAny(performed, unknown []string) bool {

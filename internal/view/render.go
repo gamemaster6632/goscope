@@ -92,13 +92,18 @@ func Render(p *Program, targets []string, maxBytes int) string {
 	bw := budget.New(maxBytes)
 	var funcs []FuncView
 	ids := make(map[string]bool)
-	violations, rows := 0, 0
+	violations, rows, warnings := 0, 0, 0
 	for _, f := range p.Funcs {
 		if matches(targets, f.ID, f.Package) {
 			funcs = append(funcs, f)
 			ids[f.ID] = true
 			violations += len(f.Violations)
 			rows += len(f.Failures)
+			for _, r := range f.Failures {
+				if len(r.Flags) > 0 {
+					warnings++
+				}
+			}
 		}
 	}
 	other := 0
@@ -115,7 +120,7 @@ func Render(p *Program, targets []string, maxBytes int) string {
 	}
 
 	bw.Linef("SEMANTIC_VIEW module=%s logic=%s pure=%s", p.Module, braces(p.Logic), braces(p.Pure))
-	bw.Linef("functions=%d/%d failure_rows=%d unknown_effects=%d kernel_violations=%d", len(funcs), len(p.Funcs), rows, unknown, violations+other)
+	bw.Linef("functions=%d/%d failure_rows=%d ledger_warnings=%d unknown_effects=%d kernel_violations=%d", len(funcs), len(p.Funcs), rows, warnings, unknown, violations+other)
 	for _, e := range p.Errors {
 		bw.Linef("ERROR (view is unreliable): %s", e)
 	}

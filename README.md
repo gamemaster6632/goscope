@@ -97,7 +97,7 @@ Ports and `context.Context` may only be parameters or method receivers, never st
 
 ## Semantic View
 
-`goscope view` folds the typed AST (not SSA) into a deterministic IR and prints, per function, the ordered effects with verbatim guards and a ledger of what is committed, unknown, and compensable if each step fails; then state×event matrices with `UNHANDLED` cells, and the assumptions relied on (unclassified calls, port contracts, possible aborts, elided pure leaves with content hashes). Output is capped by `-budget` and says when it omits lines.
+`goscope view` folds the typed AST (not SSA) into a deterministic IR and prints, per function, the ordered effects with verbatim guards and a ledger of what is committed, unknown, and compensable if each step fails (flagging hazards inline as `!UNCHECKED`, `!SWALLOWED`, `!CONTINUES(...)`, and `!UNDO-WHILE-UNKNOWN`, summarized as `ledger_warnings=N`); then state×event matrices with `UNHANDLED` cells, and the assumptions relied on (unclassified calls, port contracts, possible aborts, elided pure leaves with content hashes). Output is capped by `-budget` and says when it omits lines.
 
 `goscope view-diff` compares two IRs built over the union of both sides' scopes. `EMPTY` means the IRs are equal. That is not a proof of behavioural equivalence, and a structural refactoring is reported even when it preserves behaviour.
 

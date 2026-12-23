@@ -138,25 +138,25 @@ func semanticMutants() []mutant {
 		{name: "drop compensation", want: []string{"Stock.Release"}, edits: []edit{
 			{submitGo, release, "\t\t_ = hold\n"},
 		}},
-		{name: "compensate on unknown outcome", want: []string{"Stock.Release"}, edits: []edit{
+		{name: "compensate on unknown outcome", want: []string{"Stock.Release", "!UNDO-WHILE-UNKNOWN"}, edits: []edit{
 			{submitGo, unknownCase, "\tcase domain.ChargeUnknown:\n\t\tundoErr := stock.Release(hold)\n\t\tif undoErr != nil {\n\t\t\treturn o, undoErr\n\t\t}\n\t\treturn o, ErrChargeUnknown\n"},
 		}},
 		{name: "swallow compensation failure", edits: []edit{
 			{submitGo, "\t\t\treturn o, releaseErr\n", "\t\t\treturn o, ErrDeclined\n"},
 		}},
-		{name: "unknown outcome falls through to save", edits: []edit{
+		{name: "unknown outcome falls through to save", want: []string{"!CONTINUES(Orders.Save)"}, edits: []edit{
 			{submitGo, unknownCase, "\tcase domain.ChargeUnknown:\n"},
 		}},
-		{name: "rejected reported as success", want: []string{"ErrDeclined"}, edits: []edit{
+		{name: "rejected reported as success", want: []string{"ErrDeclined", "!SWALLOWED"}, edits: []edit{
 			{submitGo, "\t\treturn o, ErrDeclined\n", "\t\treturn o, nil\n"},
 		}},
 		{name: "wrong sentinel", edits: []edit{
 			{submitGo, "return o, ErrEmpty", "return o, ErrDeclined"},
 		}},
-		{name: "swallow save error", want: []string{"Orders.Save"}, edits: []edit{
+		{name: "swallow save error", want: []string{"Orders.Save", "!SWALLOWED"}, edits: []edit{
 			{submitGo, save, "\tsaveErr := orders.Save(placed)\n\tif saveErr != nil {\n\t\treturn o, nil\n\t}\n"},
 		}},
-		{name: "drop save error check", want: []string{"Orders.Save"}, edits: []edit{
+		{name: "drop save error check", want: []string{"Orders.Save", "!UNCHECKED"}, edits: []edit{
 			{submitGo, save, "\t_ = orders.Save(placed)\n"},
 		}},
 		{name: "save the old snapshot", edits: []edit{
@@ -329,7 +329,7 @@ func TestShopView(t *testing.T) {
 	s := observe(t, copyShop(t))
 	out := view.Render(s.prog, nil, 20000)
 	for _, want := range []string{
-		"functions=2/2", "unknown_effects=0", "kernel_violations=0",
+		"functions=2/2", "ledger_warnings=0", "unknown_effects=0", "kernel_violations=0",
 		"2.U | Pay.Charge", "NONE(Stock.Reserve)", "Stock.Release(hold); return o, ErrDeclined",
 		"StateDraft | StateCancelled | StatePlaced",
 		"internal/pricing.Price #", "lines=7 branches=1",
@@ -359,5 +359,27 @@ func TestShopView(t *testing.T) {
 	rep, err := view.Diff(back, s.prog)
 	if err != nil || !rep.Empty() {
 		t.Errorf("snapshot round trip: err=%v changes=%+v", err, rep.Changes)
+	}
+}
+
+func TestLedgerUndoWhileUnknown(t *testing.T) {
+	dir := copyShop(t)
+	apply(t, dir, []edit{{
+		submitGo,
+		"\tcase domain.ChargeUnknown:\n\t\treturn o, ErrChargeUnknown\n",
+		"\tcase domain.ChargeUnknown:\n\t\tundoErr := stock.Release(hold)\n\t\tif undoErr != nil {\n\t\t\treturn o, undoErr\n\t\t}\n\t\treturn o, ErrChargeUnknown\n",
+	}})
+	out := view.Render(observe(t, dir).prog, nil, 20000)
+	for _, want := range []string{
+		"ledger_warnings=2",
+		"2.U | Pay.Charge | Stock.Release(hold); return o, ErrChargeUnknown | Stock.Reserve | Pay.Charge | Stock.Release !UNDO-WHILE-UNKNOWN",
+		"2.U+E | Pay.Charge then Stock.Release | Stock.Release(hold) FAILS; return o, undoErr | Stock.Reserve | Pay.Charge,Stock.Release | NONE(Stock.Reserve) !UNDO-WHILE-UNKNOWN",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("view missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "2.R+E | Pay.Charge then Stock.Release | Stock.Release(hold) FAILS; return o, releaseErr | Stock.Reserve | Stock.Release | NONE(Stock.Reserve) !UNDO-WHILE-UNKNOWN") {
+		t.Errorf("2.R+E must not be flagged UNDO-WHILE-UNKNOWN:\n%s", out)
 	}
 }
