@@ -1,0 +1,24 @@
+{
+  "layers": {
+    "internal/domain": [],
+    "internal/policy": ["internal/domain"],
+    "internal/dsp": ["internal/domain"],
+    "internal/tuner": ["internal/domain", "internal/policy", "internal/dsp"],
+    "internal/winadapter": ["internal/domain", "internal/tuner"],
+    "internal/wavio": ["internal/domain", "internal/dsp"],
+    "cmd/audiotune": ["internal/domain", "internal/policy", "internal/dsp", "internal/tuner", "internal/winadapter", "internal/wavio"]
+  },
+  "logic_packages": ["internal/tuner"],
+  "pure_packages": ["internal/policy", "internal/dsp"],
+  "ports": {
+    "Probe.Inspect": {"kind": "read", "outcome": "error"},
+    "Backup.Save": {"kind": "write", "outcome": "error"},
+    "Backup.Delete": {"kind": "undo", "compensates": "Backup.Save", "idempotent": true},
+    "Backup.Load": {"kind": "read", "outcome": "error"},
+    "AudioSettings.Apply": {"kind": "external", "outcome": "three_valued"},
+    "AudioSettings.Restore": {"kind": "undo", "compensates": "AudioSettings.Apply", "idempotent": true},
+    "PowerSettings.Apply": {"kind": "external", "outcome": "three_valued"},
+    "PowerSettings.Restore": {"kind": "undo", "compensates": "PowerSettings.Apply", "idempotent": true},
+    "Verifier.Check": {"kind": "read", "outcome": "error"}
+  }
+}
