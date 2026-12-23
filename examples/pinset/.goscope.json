@@ -1,0 +1,25 @@
+{
+  "layers": {
+    "internal/domain": [],
+    "internal/policy": ["internal/domain"],
+    "internal/pinset": ["internal/domain", "internal/policy"],
+    "internal/adapter": ["internal/domain"],
+    "internal/oracle": ["internal/domain", "internal/policy", "internal/pinset"],
+    "cmd/pinset": ["internal/domain", "internal/policy", "internal/pinset", "internal/adapter"]
+  },
+  "logic_packages": ["internal/pinset"],
+  "pure_packages": ["internal/domain", "internal/policy"],
+  "ports": {
+    "Refs.Observe": {"kind": "read", "outcome": "error"},
+    "Refs.Advance": {"kind": "external", "outcome": "three_valued"},
+    "Refs.Restore": {"kind": "undo", "compensates": "Refs.Advance", "outcome": "three_valued"},
+    "Log.Save": {"kind": "write"},
+    "Log.Append": {"kind": "write"},
+    "Log.Load": {"kind": "read", "outcome": "error"},
+    "Files.Observe": {"kind": "read", "outcome": "error"},
+    "Files.Stage": {"kind": "write", "outcome": "error"},
+    "Files.Discard": {"kind": "undo", "compensates": "Files.Stage", "idempotent": true},
+    "Files.Rename": {"kind": "write", "outcome": "error"},
+    "Files.RenameBack": {"kind": "undo", "compensates": "Files.Rename"}
+  }
+}
